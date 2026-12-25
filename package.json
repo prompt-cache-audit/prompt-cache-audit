@@ -1,0 +1,52 @@
+{
+  "name": "prompt-cache-audit",
+  "version": "0.1.1",
+  "description": "Local prompt-cache pass-through probe and ~/.claude + ~/.codex usage log analyzer",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "prompt-cache-audit": "bin/cacheaudit.mjs",
+    "cacheaudit": "bin/cacheaudit.mjs"
+  },
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./probe": "./src/probe.mjs",
+    "./analyze": "./src/analyze.mjs",
+    "./pricing": "./src/pricing.mjs",
+    "./redact": "./src/redact.mjs",
+    "./receipt": "./src/receipt.mjs",
+    "./share-card": "./src/share-card.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prompt-cache-audit/prompt-cache-audit.git"
+  },
+  "homepage": "https://github.com/prompt-cache-audit/prompt-cache-audit#readme",
+  "bugs": {
+    "url": "https://github.com/prompt-cache-audit/prompt-cache-audit/issues"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "preflight": "node scripts/release-preflight.mjs"
+  },
+  "keywords": [
+    "prompt-cache",
+    "llm",
+    "anthropic",
+    "openai",
+    "claude-code",
+    "codex",
+    "cli",
+    "audit"
+  ]
+}

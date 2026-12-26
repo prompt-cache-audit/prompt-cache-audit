@@ -226,6 +226,7 @@ export function formatHelpText(version) {
 Usage:
   cacheaudit --probe [options]         Run a 2-turn fixed-prefix prompt-cache probe (<30s)
   cacheaudit --analyze [options]       Analyze ~/.claude/projects/**/*.jsonl & ~/.codex/ logs
+  cacheaudit --compare [files...]      Compare multiple --probe --json gateway reports
   cacheaudit --share-card --out <svg>  Render a cyber-audit SVG savings card (dark/light)
   cacheaudit --verify-receipt [opts]   Verify a gateway Ed25519 signed receipt offline
 
@@ -248,13 +249,15 @@ Analyze Options:
   --since <ISO-date>                   Only include records on/after timestamp
   --until <ISO-date>                   Only include records on/before timestamp
 
-Share Card & Offline Receipt Options:
+Share Card & Compare Options:
+  --compare                            Compare multiple --probe --json gateway results
+  --aggregate                          Group repeated runs by gateway/model before ranking
   --share-card                         Render an XML-escaped, zero-external-asset SVG card
   -o, --out <file.svg>                 Write rendered SVG card to file (stdout if omitted)
   --theme <dark|light>                 Card color theme (default: dark)
-  --title <text>                       Optional custom card title
+  --title <text>                       Optional custom card or leaderboard title
   --label <text>                       Optional custom subtitle/environment label
-  --input <report.json>                Render SVG card from a saved cacheaudit --json report
+  --input <report.json>                Saved report JSON (repeatable with --compare)
   --receipt <file.json>                Gateway Ed25519 signed receipt JSON for Verified badge
   --pubkey <hex|pem|file>              Trusted Ed25519 public key (hex, SPKI PEM, JWK, or file)
   --verify-receipt                     Verify --receipt against --pubkey offline (exit 0/2)

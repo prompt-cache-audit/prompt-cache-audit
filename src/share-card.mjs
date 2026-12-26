@@ -1,5 +1,5 @@
 import { verifyReceipt } from './receipt.mjs';
-import { sanitizeText } from './redact.mjs';
+import { compileSecretSanitizer, sanitizeText } from './redact.mjs';
 
 const FONT_SANS =
   "ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
@@ -9,7 +9,7 @@ const FONT_MONO =
 const CARD_WIDTH = 840;
 const CARD_HEIGHT = 440;
 
-const THEMES = {
+export const CARD_THEMES = {
   dark: {
     name: 'dark',
     bgStart: '#070B14',
@@ -76,45 +76,94 @@ const THEMES = {
   },
 };
 
-/**
- * Strip illegal XML 1.0 control characters and escape &, <, >, ", '.
- */
-export function escapeXml(value) {
-  const str = String(value ?? '')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+const XML_ENTITIES = Object.freeze({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&apos;',
+});
+
+// eslint-disable-next-line no-control-regex
+const XML_UNSAFE_TEST_RE = /[&<>"'\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uD800-\uDFFF\uFFFE\uFFFF]/;
+// Single-pass XML 1.0 sanitizer: preserves valid UTF-16 surrogate pairs, escapes XML entities, strips illegal control/nonchars/lone surrogates.
+// eslint-disable-next-line no-control-regex
+const XML_SINGLE_PASS_RE = /([\uD800-\uDBFF][\uDC00-\uDFFF])|([&<>"'])|[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uD800-\uDFFF\uFFFE\uFFFF]/g;
+
+// eslint-disable-next-line no-control-regex
+const SINGLE_LINE_CTRL_RE = /[\u0000-\u001F\u007F\u0085\u2028\u2029]+/g;
+const SINGLE_LINE_BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFFFE\uFFFF]/g;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+// eslint-disable-next-line no-control-regex
+const SINGLE_LINE_DIRTY_RE = /[\u0000-\u001F\u007F\u0085\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069\uD800-\uDFFF\uFFFE\uFFFF]|[^\S ]| {2,}|^ | $/;
+
+function safeStr(value) {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'symbol') return '';
+  try {
+    return String(value);
+  } catch {
+    return '';
+  }
 }
 
-function cleanSingleLine(value, maxChars, secrets = []) {
-  const sanitized = sanitizeText(String(value ?? ''), secrets)
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+/**
+ * Strip illegal XML 1.0 control characters, noncharacters, and lone UTF-16 surrogates,
+ * and escape &, <, >, ", '.
+ */
+export function escapeXml(value) {
+  const str = safeStr(value);
+  if (!XML_UNSAFE_TEST_RE.test(str)) {
+    return str;
+  }
+  return str.replace(XML_SINGLE_PASS_RE, (_match, pair, entity) => {
+    if (pair) return pair;
+    if (entity) return XML_ENTITIES[entity];
+    return '';
+  });
+}
+
+export function cleanSingleLine(value, maxChars, secrets = []) {
+  let sanitized = sanitizeText(safeStr(value), secrets);
+  if (SINGLE_LINE_DIRTY_RE.test(sanitized)) {
+    sanitized = sanitized
+      .replace(SINGLE_LINE_CTRL_RE, ' ')
+      .replace(SINGLE_LINE_BIDI_RE, '')
+      .replace(LONE_SURROGATE_RE, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
   if (!maxChars || sanitized.length <= maxChars) {
     return sanitized;
   }
-  return `${sanitized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  const codePoints = Array.from(sanitized);
+  if (codePoints.length <= maxChars) {
+    return sanitized;
+  }
+  return `${codePoints.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}\u2026`;
 }
 
 export function normalizeCardTheme(theme) {
   if (theme === undefined || theme === null) return 'dark';
-  const normalized = String(theme).trim().toLowerCase();
+  const normalized = safeStr(theme).trim().toLowerCase();
   if (normalized === 'dark' || normalized === 'light') {
     return normalized;
   }
-  throw new Error(`Invalid theme "${theme}"; expected "dark" or "light"`);
+  throw new Error(`Invalid theme "${safeStr(theme)}"; expected "dark" or "light"`);
 }
 
 function finiteOr(value, fallback = 0) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
 }
 
 function clamp01(value) {
@@ -163,7 +212,7 @@ function fmtCompactInt(n) {
   return `${(val / 1_000_000_000).toFixed(2)}B`;
 }
 
-function fmtAuditTimestamp(rawTs) {
+export function fmtAuditTimestamp(rawTs) {
   let date = null;
   if (rawTs instanceof Date && !Number.isNaN(rawTs.getTime())) {
     date = rawTs;
@@ -180,7 +229,7 @@ function fmtAuditTimestamp(rawTs) {
   return { iso, display };
 }
 
-function extractHostOnly(rawEndpoint, secrets = []) {
+export function extractHostOnly(rawEndpoint, secrets = []) {
   if (typeof rawEndpoint !== 'string' || !rawEndpoint.trim()) return 'custom endpoint';
   try {
     const parsed = new URL(rawEndpoint);
@@ -247,7 +296,11 @@ export function extractShareCardModel(report, options = {}) {
     throw new Error('Share card renderer requires a valid cacheaudit report object');
   }
 
-  const secrets = Array.isArray(options.secrets) ? options.secrets : [];
+  const secrets = compileSecretSanitizer(
+    options.secrets && (options.secrets.__secretPlan === true || Array.isArray(options.secrets))
+      ? options.secrets
+      : []
+  );
   const mode = report.mode;
   if (mode !== 'analyze' && mode !== 'probe') {
     throw new Error(`Unsupported report mode "${String(mode ?? '')}"; expected "analyze" or "probe"`);
@@ -263,7 +316,7 @@ export function extractShareCardModel(report, options = {}) {
     const cacheRead = Math.max(0, finiteOr(tokens.cacheRead, 0));
     const cacheWrite = Math.max(
       0,
-      finiteOr(tokens.cacheWrite5m, 0) + finiteOr(tokens.cacheWrite1h, 0)
+      finiteOr(finiteOr(tokens.cacheWrite5m, 0) + finiteOr(tokens.cacheWrite1h, 0), 0)
     );
     const uncached = Math.max(0, finiteOr(tokens.uncachedInput, 0));
 
@@ -279,14 +332,16 @@ export function extractShareCardModel(report, options = {}) {
     const sessions = Math.max(0, Math.round(finiteOr(s.sessionsAnalyzed, 0)));
     const turns = Math.max(0, Math.round(finiteOr(s.turnsAnalyzed, 0)));
 
-    const healthStatus = String(s.healthStatus || (turns === 0 ? 'no_data' : 'healthy')).toLowerCase();
+    const healthStatus = safeStr(s.healthStatus || (turns === 0 ? 'no_data' : 'healthy')).toLowerCase();
     const statusMap = {
       healthy: { label: 'HEALTHY', tone: 'good' },
       degraded: { label: 'DEGRADED', tone: 'warn' },
       bleeding: { label: 'BLEEDING', tone: 'bad' },
       no_data: { label: 'NO DATA', tone: 'neutral' },
     };
-    const statusInfo = statusMap[healthStatus] || { label: healthStatus.toUpperCase().slice(0, 10), tone: 'neutral' };
+    const statusInfo = Object.hasOwn(statusMap, healthStatus)
+      ? statusMap[healthStatus]
+      : { label: cleanSingleLine(healthStatus.toUpperCase(), 10, secrets) || 'UNKNOWN', tone: 'neutral' };
 
     const activeSources = [];
     if (report.bySource?.claude?.turns > 0) activeSources.push('Claude Code');
@@ -388,7 +443,7 @@ export function extractShareCardModel(report, options = {}) {
   const cacheRead = Math.max(0, finiteOr(turn2Usage.cacheReadTokens, 0));
   const cacheWrite = Math.max(
     0,
-    finiteOr(turn2Usage.cacheWrite5mTokens, 0) + finiteOr(turn2Usage.cacheWrite1hTokens, 0)
+    finiteOr(finiteOr(turn2Usage.cacheWrite5mTokens, 0) + finiteOr(turn2Usage.cacheWrite1hTokens, 0), 0)
   );
   const uncached = Math.max(0, finiteOr(turn2Usage.uncachedInputTokens, 0));
 
@@ -405,17 +460,19 @@ export function extractShareCardModel(report, options = {}) {
   if (!Number.isFinite(estimatedSavingsUsd)) {
     const inputPerMTok = Math.max(0, finiteOr(report.pricing?.inputPerMTok, 0));
     const turn2NoCacheInputUsd = (totalInput / 1_000_000) * inputPerMTok;
-    estimatedSavingsUsd = turn2NoCacheInputUsd * effectiveDiscountRatio;
+    estimatedSavingsUsd = finiteOr(turn2NoCacheInputUsd * effectiveDiscountRatio, 0);
   }
   const probeCostUsd = Math.max(0, finiteOr(m.estimatedProbeCostUsd, 0));
 
-  const verdict = String(report.verdict || 'warn').toLowerCase();
+  const verdict = safeStr(report.verdict || 'warn').toLowerCase();
   const verdictMap = {
     pass: { label: 'PASS', tone: 'good' },
     warn: { label: 'WARN', tone: 'warn' },
     skimming: { label: 'SKIMMING', tone: 'bad' },
   };
-  const statusInfo = verdictMap[verdict] || { label: verdict.toUpperCase().slice(0, 10), tone: 'neutral' };
+  const statusInfo = Object.hasOwn(verdictMap, verdict)
+    ? verdictMap[verdict]
+    : { label: cleanSingleLine(verdict.toUpperCase(), 10, secrets) || 'UNKNOWN', tone: 'neutral' };
 
   const provider = cleanSingleLine(report.provider || 'api', 16, secrets);
   const model = cleanSingleLine(report.resolvedModel || report.requestedModel || 'unknown', 26, secrets);
@@ -536,8 +593,13 @@ function renderVerificationIcon(state, x, y, color) {
  */
 export function renderShareCard(report, options = {}) {
   const themeName = normalizeCardTheme(options.theme);
-  const palette = THEMES[themeName];
-  const model = extractShareCardModel(report, options);
+  const palette = CARD_THEMES[themeName];
+  const secretPlan = compileSecretSanitizer(
+    options.secrets && (options.secrets.__secretPlan === true || Array.isArray(options.secrets))
+      ? options.secrets
+      : []
+  );
+  const model = extractShareCardModel(report, { ...options, secrets: secretPlan });
 
   const idPrefix = `ca-${themeName}`;
   const statusPalette = palette.tones[model.statusTone] || palette.tones.neutral;
@@ -562,26 +624,33 @@ export function renderShareCard(report, options = {}) {
   let readW = 0;
   let writeW = 0;
   let uncachedW = 0;
-  if (totalTok > 0) {
-    const sumParts = Math.max(
-      totalTok,
-      model.tokens.cacheRead + model.tokens.cacheWrite + model.tokens.uncached
-    );
-    readW = Number(((model.tokens.cacheRead / sumParts) * stackW).toFixed(2));
-    writeW = Number(((model.tokens.cacheWrite / sumParts) * stackW).toFixed(2));
-    uncachedW = Number(Math.max(0, stackW - readW - writeW).toFixed(2));
+  if (totalTok > 0 && Number.isFinite(totalTok)) {
+    const rawRead = Number.isFinite(model.tokens.cacheRead) ? model.tokens.cacheRead : 0;
+    const rawWrite = Number.isFinite(model.tokens.cacheWrite) ? model.tokens.cacheWrite : 0;
+    const rawUncached = Number.isFinite(model.tokens.uncached) ? model.tokens.uncached : 0;
+    const scale = Math.max(totalTok, rawRead, rawWrite, rawUncached, 1);
+    const nTotal = totalTok / scale;
+    const nRead = rawRead / scale;
+    const nWrite = rawWrite / scale;
+    const nUncached = rawUncached / scale;
+    const sumParts = Math.max(nTotal, nRead + nWrite + nUncached);
+    if (Number.isFinite(sumParts) && sumParts > 0) {
+      readW = Number(((nRead / sumParts) * stackW).toFixed(2));
+      writeW = Number(((nWrite / sumParts) * stackW).toFixed(2));
+      uncachedW = Number(Math.max(0, stackW - readW - writeW).toFixed(2));
+    }
   }
 
   const ariaLabel = cleanSingleLine(
     `${model.title}: ${model.cacheHitMetricLabel} ${model.cacheHitDisplay}, Estimated Savings ${model.savingsDisplay}, Effective Multiplier ${model.multiplierDisplay}, Status ${model.statusLabel}, ${model.verification.badgeText}, Audited ${model.auditTimestampDisplay}`,
     240,
-    options.secrets
+    secretPlan
   );
 
   const descText = cleanSingleLine(
     `Generated by cacheaudit (${model.mode} mode) at ${model.auditTimestampIso}. Verification: ${model.verification.badgeText}.`,
     240,
-    options.secrets
+    secretPlan
   );
 
   const colPositions = [52, 236, 420, 604];

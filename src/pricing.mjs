@@ -461,6 +461,16 @@ export function inferProviderFromModel(model, fallback = 'openai') {
   return fallback;
 }
 
+function nonNegFinite(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function toSafeTokens(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined) return 0;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 1e15) : 0;
+}
+
 /**
  * Look up pricing parameters for a model, supporting optional user overrides.
  */
@@ -471,18 +481,30 @@ export function lookupModelPricing(model, { provider, customPricing } = {}) {
   const clean = stripProviderPrefix(rawName);
   const resolvedProvider = provider || inferProviderFromModel(rawName, 'openai');
 
-  if (customPricing && typeof customPricing === 'object') {
-    const override = customPricing[rawName] || customPricing[afterSlash] || customPricing[clean];
-    if (override && typeof override.inputPerMTok === 'number') {
-      const defaults = PROVIDER_FALLBACKS[resolvedProvider] || PROVIDER_FALLBACKS.openai;
+  if (customPricing && typeof customPricing === 'object' && !Array.isArray(customPricing)) {
+    const override =
+      (Object.hasOwn(customPricing, rawName) ? customPricing[rawName] : undefined) ||
+      (Object.hasOwn(customPricing, afterSlash) ? customPricing[afterSlash] : undefined) ||
+      (Object.hasOwn(customPricing, clean) ? customPricing[clean] : undefined);
+    if (
+      override &&
+      typeof override === 'object' &&
+      !Array.isArray(override) &&
+      typeof override.inputPerMTok === 'number' &&
+      Number.isFinite(override.inputPerMTok) &&
+      override.inputPerMTok >= 0
+    ) {
+      const defaults =
+        (Object.hasOwn(PROVIDER_FALLBACKS, resolvedProvider) && PROVIDER_FALLBACKS[resolvedProvider]) ||
+        PROVIDER_FALLBACKS.openai;
       return {
-        provider: override.provider || resolvedProvider,
-        family: override.family || clean || 'custom',
+        provider: typeof override.provider === 'string' && override.provider.trim() ? override.provider.trim() : resolvedProvider,
+        family: typeof override.family === 'string' && override.family.trim() ? override.family.trim() : clean || 'custom',
         inputPerMTok: override.inputPerMTok,
-        outputPerMTok: override.outputPerMTok ?? defaults.outputPerMTok,
-        cacheReadMultiplier: override.cacheReadMultiplier ?? defaults.cacheReadMultiplier,
-        cacheWrite5mMultiplier: override.cacheWrite5mMultiplier ?? defaults.cacheWrite5mMultiplier,
-        cacheWrite1hMultiplier: override.cacheWrite1hMultiplier ?? defaults.cacheWrite1hMultiplier,
+        outputPerMTok: nonNegFinite(override.outputPerMTok, defaults.outputPerMTok),
+        cacheReadMultiplier: nonNegFinite(override.cacheReadMultiplier, defaults.cacheReadMultiplier),
+        cacheWrite5mMultiplier: nonNegFinite(override.cacheWrite5mMultiplier, defaults.cacheWrite5mMultiplier),
+        cacheWrite1hMultiplier: nonNegFinite(override.cacheWrite1hMultiplier, defaults.cacheWrite1hMultiplier),
         estimated: false,
       };
     }
@@ -503,7 +525,10 @@ export function lookupModelPricing(model, { provider, customPricing } = {}) {
     }
   }
 
-  return { ...(PROVIDER_FALLBACKS[resolvedProvider] || PROVIDER_FALLBACKS.openai) };
+  const fb =
+    (Object.hasOwn(PROVIDER_FALLBACKS, resolvedProvider) && PROVIDER_FALLBACKS[resolvedProvider]) ||
+    PROVIDER_FALLBACKS.openai;
+  return { ...fb };
 }
 
 /**
@@ -519,6 +544,11 @@ export function calculateTurnEconomics({
   outputTokens = 0,
   customPricing,
 }) {
+  const safeUncached = toSafeTokens(uncachedInputTokens);
+  const safeCacheRead = toSafeTokens(cacheReadTokens);
+  const safeWrite5m = toSafeTokens(cacheWrite5mTokens);
+  const safeWrite1h = toSafeTokens(cacheWrite1hTokens);
+  const safeOutput = toSafeTokens(outputTokens);
   const pricing = lookupModelPricing(model, { provider, customPricing });
   const inputRate = pricing.inputPerMTok / 1_000_000;
   const outputRate = pricing.outputPerMTok / 1_000_000;
@@ -527,27 +557,31 @@ export function calculateTurnEconomics({
   const cacheWrite1hRate = inputRate * pricing.cacheWrite1hMultiplier;
 
   const totalInputTokens =
-    uncachedInputTokens + cacheReadTokens + cacheWrite5mTokens + cacheWrite1hTokens;
+    safeUncached + safeCacheRead + safeWrite5m + safeWrite1h;
 
   const actualInputCostUsd =
-    uncachedInputTokens * inputRate +
-    cacheReadTokens * cacheReadRate +
-    cacheWrite5mTokens * cacheWrite5mRate +
-    cacheWrite1hTokens * cacheWrite1hRate;
+    safeUncached * inputRate +
+    safeCacheRead * cacheReadRate +
+    safeWrite5m * cacheWrite5mRate +
+    safeWrite1h * cacheWrite1hRate;
 
   const noCacheInputCostUsd = totalInputTokens * inputRate;
-  const outputCostUsd = outputTokens * outputRate;
+  const outputCostUsd = safeOutput * outputRate;
 
-  const grossCacheReadSavingsUsd = cacheReadTokens * (inputRate - cacheReadRate);
+  const grossCacheReadSavingsUsd = safeCacheRead * (inputRate - cacheReadRate);
   const cacheWriteSurchargeUsd =
-    cacheWrite5mTokens * (cacheWrite5mRate - inputRate) +
-    cacheWrite1hTokens * (cacheWrite1hRate - inputRate);
+    safeWrite5m * (cacheWrite5mRate - inputRate) +
+    safeWrite1h * (cacheWrite1hRate - inputRate);
 
   const netSavingsUsd = noCacheInputCostUsd - actualInputCostUsd;
   const effectiveInputMultiplier =
-    noCacheInputCostUsd > 0 ? actualInputCostUsd / noCacheInputCostUsd : 1;
+    noCacheInputCostUsd > 0 && Number.isFinite(actualInputCostUsd) && Number.isFinite(noCacheInputCostUsd)
+      ? actualInputCostUsd / noCacheInputCostUsd
+      : 1;
   const tokenImpliedDiscountRatio =
-    noCacheInputCostUsd > 0 ? netSavingsUsd / noCacheInputCostUsd : 0;
+    noCacheInputCostUsd > 0 && Number.isFinite(netSavingsUsd) && Number.isFinite(noCacheInputCostUsd)
+      ? netSavingsUsd / noCacheInputCostUsd
+      : 0;
 
   return {
     pricing,

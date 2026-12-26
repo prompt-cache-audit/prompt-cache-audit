@@ -16,6 +16,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -183,7 +184,7 @@ function checkTarballAndIsolatedCli(pkg) {
       cwd: workDir,
       encoding: 'utf8',
     });
-    for (const flag of ['--probe', '--analyze', '--share-card', '--verify-receipt']) {
+    for (const flag of ['--probe', '--analyze', '--compare', '--share-card', '--verify-receipt']) {
       if (!helpOut.includes(flag)) fail(`--help output missing ${flag}`);
     }
 
@@ -203,6 +204,56 @@ function checkTarballAndIsolatedCli(pkg) {
     const analyzeReport = JSON.parse(analyzeOut);
     if (analyzeReport.mode !== 'analyze') {
       fail(`Unexpected --analyze --json mode: ${analyzeReport.mode}`);
+    }
+
+    const compareFixturePath = join(workDir, 'compare-smoke.json');
+    writeFileSync(
+      compareFixturePath,
+      JSON.stringify([
+        {
+          mode: 'probe',
+          provider: 'anthropic',
+          endpoint: 'https://gw-pass.example.com/v1/messages',
+          resolvedModel: 'claude-sonnet-5-5',
+          verdict: 'pass',
+          metrics: {
+            cachePassThroughRatio: 0.99,
+            effectiveDiscountRatio: 0.94,
+            effectiveInputMultiplier: 0.06,
+            ttftTurn1Ms: 700,
+            ttftTurn2Ms: 200,
+          },
+        },
+        {
+          mode: 'probe',
+          provider: 'anthropic',
+          endpoint: 'https://gw-skim.example.com/v1/messages',
+          resolvedModel: 'claude-sonnet-5-5',
+          verdict: 'skimming',
+          metrics: {
+            cachePassThroughRatio: 0,
+            effectiveDiscountRatio: 0,
+            effectiveInputMultiplier: 1.0,
+            ttftTurn1Ms: 800,
+            ttftTurn2Ms: 250,
+          },
+        },
+      ]),
+      'utf8'
+    );
+    const compareOut = execFileSync(
+      process.execPath,
+      [unpackedBin, '--compare', '--input', compareFixturePath, '--json'],
+      { cwd: workDir, encoding: 'utf8' }
+    );
+    const compareReport = JSON.parse(compareOut);
+    if (
+      compareReport.mode !== 'compare' ||
+      compareReport.summary?.totalGateways !== 2 ||
+      compareReport.entries?.[0]?.verdict !== 'pass' ||
+      compareReport.entries?.[1]?.verdict !== 'skimming'
+    ) {
+      fail('Unexpected --compare --json smoke output from unpacked tarball');
     }
 
     return {

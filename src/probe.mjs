@@ -103,12 +103,13 @@ export function resolveEndpointUrl(provider, baseUrl) {
 }
 
 function toNonNegInt(val) {
+  if (typeof val === 'boolean' || val === null || val === undefined) return 0;
   const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 1e15) : 0;
 }
 
 function toNonNegFloat(val) {
-  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'boolean' || val === null || val === undefined || val === '') return null;
   const n = Number(val);
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
@@ -191,11 +192,12 @@ function extractBilledCost(headerMap, bodyObj, explicitBilledCost) {
 }
 
 function normalizeAnthropicUsage(rawUsage = {}) {
-  const uncachedInputTokens = toNonNegInt(rawUsage.input_tokens);
-  const cacheReadTokens = toNonNegInt(rawUsage.cache_read_input_tokens);
-  const rawCacheWrite = toNonNegInt(rawUsage.cache_creation_input_tokens);
-  const eph5m = toNonNegInt(rawUsage.cache_creation?.ephemeral_5m_input_tokens);
-  const eph1h = toNonNegInt(rawUsage.cache_creation?.ephemeral_1h_input_tokens);
+  const safe = rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage) ? rawUsage : {};
+  const uncachedInputTokens = toNonNegInt(safe.input_tokens);
+  const cacheReadTokens = toNonNegInt(safe.cache_read_input_tokens);
+  const rawCacheWrite = toNonNegInt(safe.cache_creation_input_tokens);
+  const eph5m = toNonNegInt(safe.cache_creation?.ephemeral_5m_input_tokens);
+  const eph1h = toNonNegInt(safe.cache_creation?.ephemeral_1h_input_tokens);
   let cacheWrite5mTokens = 0;
   let cacheWrite1hTokens = 0;
   if (eph5m + eph1h > 0) {
@@ -204,7 +206,7 @@ function normalizeAnthropicUsage(rawUsage = {}) {
   } else {
     cacheWrite5mTokens = rawCacheWrite;
   }
-  const outputTokens = toNonNegInt(rawUsage.output_tokens);
+  const outputTokens = toNonNegInt(safe.output_tokens);
   const totalInputTokens =
     uncachedInputTokens + cacheReadTokens + cacheWrite5mTokens + cacheWrite1hTokens;
   return {
@@ -218,18 +220,19 @@ function normalizeAnthropicUsage(rawUsage = {}) {
 }
 
 function normalizeOpenAIUsage(rawUsage = {}) {
-  const rawInput = toNonNegInt(rawUsage.input_tokens ?? rawUsage.prompt_tokens);
+  const safe = rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage) ? rawUsage : {};
+  const rawInput = toNonNegInt(safe.input_tokens ?? safe.prompt_tokens);
   const rawCached = toNonNegInt(
-    rawUsage.input_tokens_details?.cached_tokens ??
-      rawUsage.input_token_details?.cached_tokens ??
-      rawUsage.prompt_tokens_details?.cached_tokens ??
-      rawUsage.cached_input_tokens ??
-      rawUsage.cached_tokens
+    safe.input_tokens_details?.cached_tokens ??
+      safe.input_token_details?.cached_tokens ??
+      safe.prompt_tokens_details?.cached_tokens ??
+      safe.cached_input_tokens ??
+      safe.cached_tokens
   );
   const totalInputTokens = Math.max(rawInput, rawCached);
   const cacheReadTokens = Math.min(totalInputTokens, rawCached);
   const uncachedInputTokens = Math.max(0, totalInputTokens - cacheReadTokens);
-  const outputTokens = toNonNegInt(rawUsage.output_tokens ?? rawUsage.completion_tokens);
+  const outputTokens = toNonNegInt(safe.output_tokens ?? safe.completion_tokens);
   return {
     uncachedInputTokens,
     cacheReadTokens,
@@ -268,24 +271,61 @@ function parseSseFrames(buffer, { flush = false } = {}) {
   return { frames, rest };
 }
 
-function mergeMonotonicUsage(target, incoming) {
-  if (!incoming || typeof incoming !== 'object') return target;
+const FORBIDDEN_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function mergeMonotonicUsage(target, incoming, depth = 0) {
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming) || depth > 16) {
+    return target;
+  }
   for (const [k, v] of Object.entries(incoming)) {
-    if (v === undefined || v === null) continue;
-    if (typeof v === 'number' && Number.isFinite(v)) {
-      const prev = Number(target[k]);
+    if (FORBIDDEN_MERGE_KEYS.has(k) || v === undefined || v === null) continue;
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      const prev = Object.hasOwn(target, k) ? Number(target[k]) : NaN;
       target[k] = Number.isFinite(prev) ? Math.max(prev, v) : v;
     } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const existing = Object.hasOwn(target, k) ? target[k] : null;
       const prevObj =
-        target[k] && typeof target[k] === 'object' && !Array.isArray(target[k])
-          ? { ...target[k] }
-          : {};
-      target[k] = mergeMonotonicUsage(prevObj, v);
-    } else if (target[k] === undefined) {
+        existing && typeof existing === 'object' && !Array.isArray(existing)
+          ? Object.assign(Object.create(null), existing)
+          : Object.create(null);
+      target[k] = mergeMonotonicUsage(prevObj, v, depth + 1);
+    } else if (!Object.hasOwn(target, k)) {
       target[k] = v;
     }
   }
   return target;
+}
+
+const MAX_STREAM_BYTES = 16 * 1024 * 1024;
+const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 2 * 1024 * 1024;
+
+function extractUpstreamErrorMessage(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  if (obj.type === 'error' || obj.type === 'response.failed') {
+    const detail = obj.error?.message || obj.response?.error?.message || obj.message || obj.error || obj;
+    return typeof detail === 'string' ? detail : JSON.stringify(detail);
+  }
+  if (obj.error !== undefined && obj.error !== null && obj.error !== false) {
+    const detail = typeof obj.error === 'string' ? obj.error : obj.error.message || JSON.stringify(obj.error);
+    return String(detail);
+  }
+  if (obj.response && typeof obj.response === 'object' && !Array.isArray(obj.response)) {
+    if (obj.response.error !== undefined && obj.response.error !== null && obj.response.error !== false) {
+      const detail =
+        typeof obj.response.error === 'string'
+          ? obj.response.error
+          : obj.response.error.message || JSON.stringify(obj.response.error);
+      return String(detail);
+    }
+    if (obj.response.status === 'failed') {
+      return `response status failed`;
+    }
+  }
+  if (obj.status === 'failed') {
+    return 'upstream status failed';
+  }
+  return null;
 }
 
 function sanitizeSnippet(rawText, maxLen, secrets) {
@@ -293,25 +333,33 @@ function sanitizeSnippet(rawText, maxLen, secrets) {
   if (!str) return '';
   const maxSecretLen = secrets.reduce(
     (max, s) =>
-      typeof s === 'string' ? Math.max(max, s.length, encodeURIComponent(s).length) : max,
+      typeof s === 'string'
+        ? Math.max(
+            max,
+            s.length,
+            encodeURIComponent(s).length,
+            JSON.stringify(s).length * 2,
+            Math.ceil((Buffer.byteLength(s, 'utf8') * 4) / 3) + 4
+          )
+        : max,
     0
   );
   const tailGuard = Math.max(maxSecretLen, 64);
   const windowLen = Math.max(65536, maxLen + tailGuard * 4);
   const truncatedInput = str.length > windowLen;
   const cleaned = sanitizeText(truncatedInput ? str.slice(0, windowLen) : str, secrets);
-  if (cleaned.length > maxLen) {
-    return cleaned.slice(0, maxLen);
-  }
-  if (truncatedInput) {
-    return cleaned.slice(0, Math.max(0, cleaned.length - tailGuard));
-  }
-  return cleaned;
+  const safeCleaned = truncatedInput
+    ? cleaned.slice(0, Math.max(0, cleaned.length - tailGuard))
+    : cleaned;
+  return safeCleaned.length > maxLen ? safeCleaned.slice(0, maxLen) : safeCleaned;
 }
 
-async function consumeStreamBody(body, provider, startMs, now, secrets) {
+async function consumeStreamBody(body, provider, startMs, now, secrets, signal) {
   const decoder = new TextDecoder();
   let buffer = '';
+  let totalBytes = 0;
+  let frameCount = 0;
+  let rawPrefix = '';
   let firstDeltaMs = null;
   let firstAnyEventMs = null;
   let responseModel = null;
@@ -320,11 +368,16 @@ async function consumeStreamBody(body, provider, startMs, now, secrets) {
   let billedCostFromStream = null;
 
   const processFrame = (frame) => {
+    frameCount += 1;
     if (!frame.data || frame.data === '[DONE]') return;
     let payload;
     try {
       payload = JSON.parse(frame.data);
     } catch {
+      return;
+    }
+
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return;
     }
 
@@ -334,12 +387,14 @@ async function consumeStreamBody(body, provider, startMs, now, secrets) {
       firstAnyEventMs = tNow;
     }
 
-    if (evtType === 'error' || evtType === 'response.failed') {
-      const errMsg =
-        payload.error?.message ||
-        payload.response?.error?.message ||
-        JSON.stringify(payload.error || payload);
-      throw new Error(`Upstream stream error: ${sanitizeSnippet(String(errMsg), 400, secrets)}`);
+    const upstreamErr =
+      evtType === 'error' || evtType === 'response.failed'
+        ? payload.error?.message ||
+          payload.response?.error?.message ||
+          JSON.stringify(payload.error || payload)
+        : extractUpstreamErrorMessage(payload);
+    if (upstreamErr) {
+      throw new Error(`Upstream stream error: ${sanitizeSnippet(String(upstreamErr), 400, secrets)}`);
     }
 
     if (provider === 'anthropic') {
@@ -373,7 +428,7 @@ async function consumeStreamBody(body, provider, startMs, now, secrets) {
         responseModel = resp.model || responseModel;
         responseId = resp.id || responseId;
         if (resp.usage) {
-          mergedUsage = { ...mergedUsage, ...resp.usage };
+          mergeMonotonicUsage(mergedUsage, resp.usage);
         }
       } else if (evtType === 'response.created' && payload.response) {
         responseModel = payload.response.model || responseModel;
@@ -385,6 +440,11 @@ async function consumeStreamBody(body, provider, startMs, now, secrets) {
   };
 
   if (typeof body === 'string') {
+    totalBytes = Buffer.byteLength(body, 'utf8');
+    if (totalBytes > MAX_STREAM_BYTES) {
+      throw new Error(`Upstream stream exceeded maximum allowed size (${MAX_STREAM_BYTES} bytes)`);
+    }
+    rawPrefix = body.slice(0, 8192);
     const { frames, rest } = parseSseFrames(`${body}\n\n`, { flush: true });
     for (const frame of frames) processFrame(frame);
     if (rest.trim()) {
@@ -393,19 +453,58 @@ async function consumeStreamBody(body, provider, startMs, now, secrets) {
     }
   } else {
     for await (const chunk of body) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error(sanitizeText(String(signal.reason || 'Probe stream aborted'), secrets));
+      }
+      const chunkBytes =
+        typeof chunk === 'string'
+          ? Buffer.byteLength(chunk, 'utf8')
+          : chunk?.byteLength ?? chunk?.length ?? 0;
+      totalBytes += chunkBytes;
+      if (totalBytes > MAX_STREAM_BYTES) {
+        throw new Error(`Upstream stream exceeded maximum allowed size (${MAX_STREAM_BYTES} bytes)`);
+      }
       const text =
         typeof chunk === 'string'
           ? chunk
           : decoder.decode(chunk, { stream: true });
+      if (rawPrefix.length < 8192) {
+        rawPrefix += text.slice(0, 8192 - rawPrefix.length);
+      }
       buffer += text;
+      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+        throw new Error(`Upstream SSE frame exceeded maximum buffer size (${MAX_SSE_BUFFER_CHARS} chars)`);
+      }
       const { frames, rest } = parseSseFrames(buffer, { flush: false });
       buffer = rest;
       for (const frame of frames) processFrame(frame);
+    }
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error(sanitizeText(String(signal.reason || 'Probe stream aborted'), secrets));
     }
     buffer += decoder.decode();
     if (buffer.trim()) {
       const { frames } = parseSseFrames(`${buffer}\n\n`, { flush: true });
       for (const frame of frames) processFrame(frame);
+    }
+  }
+
+  // Detect fake HTTP 200 SSE responses that actually returned a raw JSON error payload
+  if (frameCount === 0 && rawPrefix.trimStart().startsWith('{')) {
+    try {
+      const rawJson = JSON.parse(rawPrefix.trim());
+      const errMsg = extractUpstreamErrorMessage(rawJson);
+      if (errMsg) {
+        throw new Error(`Upstream stream error: ${sanitizeSnippet(errMsg, 400, secrets)}`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Upstream stream error:')) {
+        throw err;
+      }
     }
   }
 
@@ -564,11 +663,17 @@ async function executeTurn({
       rawResponse?.body &&
       typeof rawResponse.body !== 'string' &&
       typeof rawResponse.body[Symbol.asyncIterator] === 'function';
+    const trimmedBodyStr =
+      typeof rawResponse?.body === 'string' ? rawResponse.body.trimStart() : '';
     const isSseText =
       typeof rawResponse?.body === 'string' &&
       (contentType.includes('text/event-stream') ||
-        rawResponse.body.includes('data: ') ||
-        rawResponse.body.includes('event: '));
+        (!contentType.includes('application/json') &&
+          !trimmedBodyStr.startsWith('{') &&
+          !trimmedBodyStr.startsWith('[') &&
+          (trimmedBodyStr.startsWith('data:') ||
+            trimmedBodyStr.startsWith('event:') ||
+            trimmedBodyStr.startsWith(':'))));
     const shouldParseSse =
       (isWebResponse && contentType.includes('text/event-stream') && rawResponse.body) ||
       (!isWebResponse && (isAsyncIterable || isSseText));
@@ -579,7 +684,8 @@ async function executeTurn({
         provider,
         startMs,
         now,
-        secrets
+        secrets,
+        controller.signal
       );
       const billedCostUsd = extractBilledCost(
         headerMap,
@@ -604,6 +710,9 @@ async function executeTurn({
     let jsonBody;
     if (isWebResponse) {
       const rawText = await rawResponse.text();
+      if (Buffer.byteLength(rawText, 'utf8') > MAX_ERROR_BODY_BYTES * 8) {
+        throw new Error(`Probe turn ${turn} response body exceeded maximum allowed size`);
+      }
       try {
         jsonBody = JSON.parse(rawText);
       } catch {
@@ -612,6 +721,9 @@ async function executeTurn({
         );
       }
     } else if (typeof rawResponse?.body === 'string') {
+      if (Buffer.byteLength(rawResponse.body, 'utf8') > MAX_ERROR_BODY_BYTES * 8) {
+        throw new Error(`Probe turn ${turn} response body exceeded maximum allowed size`);
+      }
       try {
         jsonBody = JSON.parse(rawResponse.body);
       } catch {
@@ -621,6 +733,17 @@ async function executeTurn({
       }
     } else {
       jsonBody = rawResponse?.body ?? {};
+    }
+
+    if (!jsonBody || typeof jsonBody !== 'object' || Array.isArray(jsonBody)) {
+      throw new Error(`Probe turn ${turn} returned non-object JSON response`);
+    }
+
+    const fake200Error = extractUpstreamErrorMessage(jsonBody);
+    if (fake200Error) {
+      throw new Error(
+        `Probe turn ${turn} returned upstream error payload (HTTP ${status}): ${sanitizeSnippet(fake200Error, 400, secrets)}`
+      );
     }
 
     const endMs = now();
@@ -818,15 +941,15 @@ export function evaluateProbeVerdict({
 }
 
 function round2(n) {
-  return Math.round(n * 100) / 100;
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
 }
 
 function round4(n) {
-  return Math.round(n * 10000) / 10000;
+  return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
 }
 
 function round6(n) {
-  return Math.round(n * 1_000_000) / 1_000_000;
+  return Number.isFinite(n) ? Math.round(n * 1_000_000) / 1_000_000 : 0;
 }
 
 /**

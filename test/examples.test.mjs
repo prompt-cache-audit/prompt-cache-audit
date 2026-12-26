@@ -75,6 +75,17 @@ test('packaging: MIT LICENSE, README, sample dark/light SVG cards, and CI workfl
   assert.match(ci, /actions\/checkout@v4/);
   assert.match(ci, /actions\/setup-node@v4/);
 
+  const ciTemplatePath = join(REPO_ROOT, 'examples', 'ci-cache-regression.yml');
+  assert.equal(existsSync(ciTemplatePath), true);
+  const ciTemplate = readFileSync(ciTemplatePath, 'utf8');
+  assert.match(ciTemplate, /prompt-cache-audit/);
+  assert.match(ciTemplate, /--probe/);
+  assert.match(ciTemplate, /--strict/);
+  assert.match(ciTemplate, /actions\/checkout@v4/);
+  assert.match(ciTemplate, /actions\/setup-node@v4/);
+  assert.match(readme, /--compare/);
+  assert.match(readme, /examples\/ci-cache-regression\.yml/);
+
   assert.equal(pkg.repository?.type, 'git');
   assert.match(String(pkg.repository?.url || ''), /^git\+https:\/\/github\.com\/[^/]+\/(?:cacheaudit|prompt-cache-audit)\.git$/);
   assert.match(String(pkg.homepage || ''), /^https:\/\/github\.com\/[^/]+\/(?:cacheaudit|prompt-cache-audit)#readme$/);

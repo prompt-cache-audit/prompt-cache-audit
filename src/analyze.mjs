@@ -32,16 +32,17 @@ const CODEX_SKIP_FILES = new Set([
 ]);
 
 function toNonNegInt(val) {
+  if (typeof val === 'boolean' || val === null || val === undefined) return 0;
   const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 1e15) : 0;
 }
 
 function round2(n) {
-  return Math.round(n * 100) / 100;
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
 }
 
 function round4(n) {
-  return Math.round(n * 10000) / 10000;
+  return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
 }
 
 function parseTimestampMs(raw) {

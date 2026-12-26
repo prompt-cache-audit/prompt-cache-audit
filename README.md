@@ -5,6 +5,7 @@ Zero-dependency Node.js CLI (`>=22`) for measuring LLM prompt-cache pass-through
 ## Features
 
 - **2-Turn Pass-Through Probe (`--probe`)**: Sends a deterministic fixed prefix (`~2,200` tokens by default) across two sequential turns to Anthropic `/v1/messages` or OpenAI `/v1/responses` (or compatible gateways), measuring cache read pass-through, TTFT speedup, effective input multiplier, and billing-vs-token consistency in under 30 seconds.
+- **Multi-Gateway Comparison Leaderboard (`--compare`)**: Reads multiple `--probe --json` reports (or a JSON array), ranks gateways by verdict (`pass`/`warn`/`skimming`), realized cache hit rate, effective cost multiplier, warm TTFT, latency drift, and Ed25519 receipt status, and renders either a reproducible Markdown table or a high-contrast 16:9 dark/light SVG leaderboard card.
 - **Local Usage Log Analyzer (`--analyze`)**: Scans local `~/.claude/projects/**/*.jsonl` and `~/.codex/` rollout logs offline to compute overall and warm-turn cache hit rates, estimated reference-pricing savings (accounting for Anthropic 5m/1h cache write surcharges), and warm-turn cache-miss bleed while isolating Claude Code subagent/sidechain timelines.
 - **Standalone SVG Share Cards (`--share-card`)**: Renders crisp 840×440 dark or light SVG audit cards with strict XML escaping, secret redaction, and zero external assets (no remote fonts, images, scripts, or `<foreignObject>`).
 - **Offline Ed25519 Receipt Verification (`--verify-receipt`)**: Cryptographically verifies canonical JSON receipts using built-in `node:crypto` Ed25519 without making network requests or trusting keys embedded inside untrusted receipts.
@@ -96,7 +97,25 @@ Health classifications:
 - `bleeding`: Warm-turn hit rate `<25%` or cache-miss bleed share `>=35%` of no-cache input cost.
 - `no_data`: No parseable usage records in the selected scope/window.
 
-### 3. Shareable SVG Cards (`--share-card`)
+### 3. Multi-Gateway Leaderboard & 16:9 SVG Cards (`--compare`)
+
+Compare saved `--probe --json` runs across multiple providers or gateway configurations:
+
+```bash
+# Render a reproducible Markdown benchmark table
+npx prompt-cache-audit --compare gw-direct.json gw-proxy-a.json gw-proxy-b.json
+
+# Or combine repeated --input flags / a JSON array file and export a 16:9 dark/light leaderboard SVG
+npx prompt-cache-audit --compare \
+  --input all-gateways.json \
+  --pubkey ./trusted-keys.jwks.json \
+  --share-card --theme dark --out gateway-leaderboard.svg
+
+# Exit non-zero in CI if any gateway is warn (1) or skimming (2)
+npx prompt-cache-audit --compare --input all-gateways.json --strict --json
+```
+
+### 4. Shareable SVG Cards (`--share-card`)
 
 ```bash
 # Render directly from live analysis (dark or light)
@@ -112,7 +131,7 @@ npx prompt-cache-audit --share-card \
   --out team-audit.svg
 ```
 
-### 4. Offline Ed25519 Receipt Verification (`--verify-receipt`)
+### 5. Offline Ed25519 Receipt Verification (`--verify-receipt`)
 
 Gateways that issue Ed25519-signed cache receipts over canonical JSON payloads can be verified completely offline against a trusted public key (raw 32-byte hex, base64/base64url, SPKI PEM, OKP Ed25519 JWK, key descriptor JSON, or JWKS file):
 
@@ -146,7 +165,7 @@ Expected signed receipt JSON envelope:
 }
 ```
 
-### 5. Reference Pricing & Custom Overrides (`--pricing`)
+### 6. Reference Pricing & Custom Overrides (`--pricing`)
 
 Built-in reference public list pricing (base tier, USD per 1M tokens) covers Anthropic Claude 5.x (`claude-fable-5-2`, `claude-fable-5-1`, `claude-fable-5`, `claude-opus-5-5`, `claude-opus-5`, `claude-sonnet-5-5`, `claude-sonnet-5`, `claude-haiku-5-5`), Claude 4.x / 3.x, and OpenAI GPT-6.x (`gpt-6.2-astra`, `gpt-6-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6.1-terra`, `gpt-6-luna`), GPT-5.x / Codex, GPT-4.1 / 4o, and `o3` / `o4-mini`.
 
@@ -165,12 +184,17 @@ Pass `--pricing pricing.json` to override or add custom model pricing:
 }
 ```
 
+### 7. GitHub Actions CI Cache Regression Gate
+
+Copy [`examples/ci-cache-regression.yml`](examples/ci-cache-regression.yml) into `.github/workflows/cache-regression.yml` and set the repository secret `CACHE_AUDIT_API_KEY` (plus optional `CACHE_AUDIT_BASE_URL` / `CACHE_AUDIT_MODEL` variables). It probes your endpoint on a schedule with `--strict`, writes metrics to the workflow job summary, and uploads the JSON + dark SVG audit card as artifacts.
+
 ## CLI Reference
 
 ```text
 Usage:
   prompt-cache-audit --probe [options]         Run a 2-turn fixed-prefix prompt-cache probe (<30s)
   prompt-cache-audit --analyze [options]       Analyze ~/.claude/projects/**/*.jsonl & ~/.codex/ logs
+  prompt-cache-audit --compare [files...]      Compare multiple --probe --json gateway reports
   prompt-cache-audit --share-card --out <svg>  Render a cyber-audit SVG savings card (dark/light)
   prompt-cache-audit --verify-receipt [opts]   Verify a gateway Ed25519 signed receipt offline
 ```
@@ -184,6 +208,9 @@ Run `npx prompt-cache-audit --help` for the complete list of flags.
 ```js
 import {
   analyzeLogs,
+  compareProbes,
+  formatCompareMarkdown,
+  renderCompareCard,
   renderShareCard,
   runProbe,
   verifyReceipt,
@@ -193,7 +220,7 @@ const report = await analyzeLogs({ source: 'all', days: 30 });
 const svg = renderShareCard(report, { theme: 'dark' });
 ```
 
-Subpath exports are also available: `prompt-cache-audit/probe`, `prompt-cache-audit/analyze`, `prompt-cache-audit/pricing`, `prompt-cache-audit/redact`, `prompt-cache-audit/receipt`, and `prompt-cache-audit/share-card`.
+Subpath exports are also available: `prompt-cache-audit/probe`, `prompt-cache-audit/analyze`, `prompt-cache-audit/compare`, `prompt-cache-audit/pricing`, `prompt-cache-audit/redact`, `prompt-cache-audit/receipt`, and `prompt-cache-audit/share-card`.
 
 ## Security & Privacy
 

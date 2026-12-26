@@ -1,8 +1,14 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { analyzeLogs } from './analyze.mjs';
+import {
+  compareProbes,
+  formatCompareMarkdown,
+  loadCompareInputs,
+  renderCompareCard,
+} from './compare.mjs';
 import {
   formatAnalyzeReport,
   formatHelpText,
@@ -22,8 +28,17 @@ import { normalizeCardTheme, renderShareCard } from './share-card.mjs';
 const PKG_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
 const PKG_VERSION = JSON.parse(readFileSync(PKG_PATH, 'utf8')).version;
 
+const MAX_CUSTOM_PRICING_BYTES = 1024 * 1024;
+
 function loadCustomPricing(filePath) {
   if (!filePath) return undefined;
+  const st = statSync(filePath);
+  if (!st.isFile()) {
+    throw new Error('Custom pricing path must point to a regular file');
+  }
+  if (st.size > MAX_CUSTOM_PRICING_BYTES) {
+    throw new Error(`Custom pricing file exceeds maximum allowed size (${MAX_CUSTOM_PRICING_BYTES} bytes)`);
+  }
   const raw = readFileSync(filePath, 'utf8');
   const parsed = JSON.parse(raw);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -32,10 +47,19 @@ function loadCustomPricing(filePath) {
   return parsed;
 }
 
+const MAX_SAVED_REPORT_BYTES = 32 * 1024 * 1024;
+
 function loadSavedReport(filePath) {
   const trimmed = String(filePath ?? '').trim();
   if (!trimmed) {
     throw new Error('Invalid value for --input: expected a JSON report file path');
+  }
+  const st = statSync(trimmed);
+  if (!st.isFile()) {
+    throw new Error('Input report path must point to a regular file');
+  }
+  if (st.size > MAX_SAVED_REPORT_BYTES) {
+    throw new Error(`Input report file exceeds maximum allowed size (${MAX_SAVED_REPORT_BYTES} bytes)`);
   }
   const raw = readFileSync(trimmed, 'utf8');
   const parsed = JSON.parse(raw);
@@ -43,14 +67,65 @@ function loadSavedReport(filePath) {
     !parsed ||
     typeof parsed !== 'object' ||
     Array.isArray(parsed) ||
-    (parsed.mode !== 'analyze' && parsed.mode !== 'probe')
+    (parsed.mode !== 'analyze' && parsed.mode !== 'probe' && parsed.mode !== 'compare')
   ) {
     throw new Error(
-      'Input report file must contain a valid cacheaudit --json report (mode "analyze" or "probe")'
+      'Input report file must contain a valid cacheaudit --json report (mode "analyze", "probe", or "compare")'
     );
   }
   // Strip any self-asserted verification status from untrusted JSON report files.
   const { receiptVerification: _ignored, ...sanitized } = parsed;
+  if (sanitized.mode === 'compare' && Array.isArray(sanitized.entries)) {
+    let passCount = 0;
+    let warnCount = 0;
+    let skimmingCount = 0;
+    let invalidReceiptCount = 0;
+    sanitized.entries = sanitized.entries
+      .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+      .map((entry) => {
+        const { receiptVerification: prevRv, ...cleanEntry } = entry;
+        const v = typeof cleanEntry.verdict === 'string' ? cleanEntry.verdict.toLowerCase() : '';
+        if (v === 'pass') passCount += 1;
+        else if (v === 'warn') warnCount += 1;
+        else if (v === 'skimming') skimmingCount += 1;
+        else warnCount += 1;
+        if (prevRv && typeof prevRv === 'object' && prevRv.status === 'invalid') {
+          invalidReceiptCount += 1;
+        }
+        return {
+          ...cleanEntry,
+          receiptVerification: {
+            status: 'none',
+            verified: false,
+            keyId: null,
+            publicKeyFingerprint: null,
+            receiptId: null,
+            issuer: null,
+            reason: null,
+            summary: 'Offline verification not re-run from saved compare summary.',
+          },
+        };
+      });
+    const baseSummary =
+      sanitized.summary && typeof sanitized.summary === 'object' && !Array.isArray(sanitized.summary)
+        ? sanitized.summary
+        : {};
+    const prevInvalidSummary =
+      typeof baseSummary.invalidReceiptCount === 'number' &&
+      Number.isFinite(baseSummary.invalidReceiptCount) &&
+      baseSummary.invalidReceiptCount > 0
+        ? Math.round(baseSummary.invalidReceiptCount)
+        : 0;
+    sanitized.summary = {
+      ...baseSummary,
+      totalGateways: sanitized.entries.length,
+      passCount,
+      warnCount,
+      skimmingCount,
+      verifiedCount: 0,
+      invalidReceiptCount: Math.max(invalidReceiptCount, prevInvalidSummary),
+    };
+  }
   return sanitized;
 }
 
@@ -107,6 +182,8 @@ export async function runCli(argv = [], deps = {}) {
       options: {
         probe: { type: 'boolean', default: false },
         analyze: { type: 'boolean', default: false },
+        compare: { type: 'boolean', default: false },
+        aggregate: { type: 'boolean', default: false },
         provider: { type: 'string' },
         'base-url': { type: 'string' },
         'api-key': { type: 'string' },
@@ -129,7 +206,7 @@ export async function runCli(argv = [], deps = {}) {
         theme: { type: 'string' },
         title: { type: 'string' },
         label: { type: 'string' },
-        input: { type: 'string' },
+        input: { type: 'string', multiple: true },
         receipt: { type: 'string' },
         pubkey: { type: 'string' },
         'public-key': { type: 'string' },
@@ -155,23 +232,23 @@ export async function runCli(argv = [], deps = {}) {
   }
 
   const subcommand = positionals[0]?.toLowerCase();
-  const knownSubcommands = new Set(['probe', 'analyze', 'share-card', 'verify-receipt']);
+  const knownSubcommands = new Set(['probe', 'analyze', 'compare', 'share-card', 'verify-receipt']);
   const wantProbe = values.probe || subcommand === 'probe';
   const wantAnalyze = values.analyze || subcommand === 'analyze';
+  const wantCompare = values.compare || subcommand === 'compare';
   const wantShareCard = values['share-card'] || subcommand === 'share-card';
   const wantVerifyReceipt = values['verify-receipt'] || subcommand === 'verify-receipt';
+  const comparePositionalFiles =
+    wantCompare ? (subcommand === 'compare' ? positionals.slice(1) : positionals) : [];
 
-  if (
-    values.help ||
-    (!wantProbe && !wantAnalyze && !wantShareCard && !wantVerifyReceipt && positionals.length === 0)
-  ) {
+  if (values.help || argv.length === 0) {
     stdout.write(formatHelpText(PKG_VERSION));
     return 0;
   }
 
-  if (positionals.length > 0 && !knownSubcommands.has(subcommand)) {
+  if (!wantCompare && positionals.length > 0 && !knownSubcommands.has(subcommand)) {
     stderr.write(
-      `Error: Unknown command "${sanitizeText(positionals[0], secrets)}". Use --probe, --analyze, --share-card, or --verify-receipt.\n`
+      `Error: Unknown command "${sanitizeText(positionals[0], secrets)}". Use --probe, --analyze, --compare, --share-card, or --verify-receipt.\n`
     );
     return 1;
   }
@@ -181,9 +258,16 @@ export async function runCli(argv = [], deps = {}) {
     return 1;
   }
 
-  if (wantVerifyReceipt && (wantProbe || wantAnalyze || wantShareCard)) {
+  if (wantCompare && (wantProbe || wantAnalyze || wantVerifyReceipt)) {
     stderr.write(
-      'Error: Cannot combine --verify-receipt with --probe, --analyze, or --share-card.\n'
+      'Error: Cannot combine --compare with --probe, --analyze, or --verify-receipt.\n'
+    );
+    return 1;
+  }
+
+  if (wantVerifyReceipt && (wantProbe || wantAnalyze || wantCompare || wantShareCard)) {
+    stderr.write(
+      'Error: Cannot combine --verify-receipt with --probe, --analyze, --compare, or --share-card.\n'
     );
     return 1;
   }
@@ -200,13 +284,37 @@ export async function runCli(argv = [], deps = {}) {
     return 1;
   }
 
-  if (values.input !== undefined && !wantShareCard) {
-    stderr.write('Error: --input requires --share-card.\n');
+  if (values.input !== undefined && !wantShareCard && !wantCompare) {
+    stderr.write('Error: --input requires --share-card or --compare.\n');
     return 1;
+  }
+
+  if (
+    !wantProbe &&
+    !wantAnalyze &&
+    !wantCompare &&
+    !wantShareCard &&
+    !wantVerifyReceipt &&
+    positionals.length === 0
+  ) {
+    stdout.write(formatHelpText(PKG_VERSION));
+    return 0;
   }
 
   if (values.input !== undefined && (wantProbe || wantAnalyze)) {
     stderr.write('Error: Cannot combine --input with --probe or --analyze.\n');
+    return 1;
+  }
+
+  if (!wantCompare && Array.isArray(values.input) && values.input.length > 1) {
+    stderr.write('Error: Multiple --input flags require --compare.\n');
+    return 1;
+  }
+
+  if (wantCompare && values.receipt !== undefined) {
+    stderr.write(
+      'Error: Cannot combine --compare with single --receipt; embed receipts in probe JSON or pass --pubkey.\n'
+    );
     return 1;
   }
 
@@ -254,7 +362,7 @@ export async function runCli(argv = [], deps = {}) {
       throw new Error('--receipt requires --pubkey <hex|pem|file> for offline Ed25519 verification');
     }
 
-    if (!wantProbe && values.input === undefined && rawPubkey && !values.receipt) {
+    if (!wantProbe && !wantCompare && values.input === undefined && rawPubkey && !values.receipt) {
       throw new Error('--pubkey requires --receipt <file.json>');
     }
 
@@ -274,8 +382,20 @@ export async function runCli(argv = [], deps = {}) {
     const customPricing = loadCustomPricing(values.pricing);
     let report;
 
-    if (values.input !== undefined) {
-      report = loadSavedReport(values.input);
+    if (wantCompare) {
+      const compareInputPaths = [
+        ...(Array.isArray(values.input) ? values.input : []),
+        ...comparePositionalFiles,
+      ];
+      const loadedItems = loadCompareInputs(compareInputPaths, { secrets });
+      report = compareProbes(loadedItems, {
+        aggregate: values.aggregate,
+        publicKey: preloadedPubKey,
+        timestamp: deps.nowMs,
+        secrets,
+      });
+    } else if (values.input !== undefined) {
+      report = loadSavedReport(values.input[0]);
     } else if (wantProbe) {
       let inferredProvider = values.provider;
       if (!inferredProvider && !values.model && !values['base-url']) {
@@ -331,7 +451,7 @@ export async function runCli(argv = [], deps = {}) {
     let receiptVerification = null;
     if (preloadedReceipt) {
       receiptVerification = verifyReceipt(preloadedReceipt, preloadedPubKey, { report, secrets });
-    } else if (preloadedPubKey !== null) {
+    } else if (preloadedPubKey !== null && !wantCompare) {
       if (report.receipt) {
         receiptVerification = verifyReceipt(report.receipt, preloadedPubKey, { report, secrets });
       } else if (wantProbe) {
@@ -356,13 +476,21 @@ export async function runCli(argv = [], deps = {}) {
     const enrichedReport = receiptVerification ? { ...report, receiptVerification } : report;
 
     if (wantShareCard) {
-      const svg = renderShareCard(enrichedReport, {
-        theme,
-        title: values.title,
-        label: values.label,
-        receiptVerification,
-        secrets,
-      });
+      const svg =
+        enrichedReport.mode === 'compare'
+          ? renderCompareCard(enrichedReport, {
+              theme,
+              title: values.title,
+              label: values.label,
+              secrets,
+            })
+          : renderShareCard(enrichedReport, {
+              theme,
+              title: values.title,
+              label: values.label,
+              receiptVerification,
+              secrets,
+            });
 
       if (outPath) {
         const parentDir = dirname(outPath);
@@ -375,6 +503,9 @@ export async function runCli(argv = [], deps = {}) {
           stdout.write(
             `${JSON.stringify({ ...enrichedReport, shareCard: { path: outPath, theme } }, null, 2)}\n`
           );
+        } else if (wantCompare) {
+          stdout.write(formatCompareMarkdown(enrichedReport, { title: values.title, secrets }));
+          stdout.write(`\nShare Card       : ${outPath} (${theme} theme)\n`);
         } else if (values.input !== undefined) {
           stdout.write(`Share Card       : ${outPath} (${theme} theme)\n`);
           if (receiptVerification) {
@@ -401,6 +532,8 @@ export async function runCli(argv = [], deps = {}) {
       }
     } else if (values.json) {
       stdout.write(`${JSON.stringify(enrichedReport, null, 2)}\n`);
+    } else if (wantCompare) {
+      stdout.write(formatCompareMarkdown(enrichedReport, { title: values.title, secrets }));
     } else if (wantProbe) {
       stdout.write(formatProbeReport(enrichedReport, { color: deps.color }));
       if (receiptVerification) {
@@ -415,8 +548,12 @@ export async function runCli(argv = [], deps = {}) {
 
     if (values.strict) {
       if (receiptVerification && !receiptVerification.verified) return 2;
-      if (wantProbe && report.verdict === 'skimming') return 2;
-      if (wantProbe && report.verdict === 'warn') return 1;
+      if (report.mode === 'probe' && report.verdict === 'skimming') return 2;
+      if (report.mode === 'probe' && report.verdict === 'warn') return 1;
+      if (report.mode === 'compare') {
+        if (report.summary?.skimmingCount > 0 || report.summary?.invalidReceiptCount > 0) return 2;
+        if (report.summary?.warnCount > 0 || report.summary?.totalGateways === 0) return 1;
+      }
     }
     return 0;
   } catch (err) {

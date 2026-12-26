@@ -1,6 +1,14 @@
 export { analyzeLogs } from './analyze.mjs';
 export { runCli } from './cli.mjs';
 export {
+  compareProbes,
+  formatCompareMarkdown,
+  loadCompareInputs,
+  RECEIPT_RANK,
+  renderCompareCard,
+  VERDICT_RANK,
+} from './compare.mjs';
+export {
   formatAnalyzeReport,
   formatHelpText,
   formatProbeReport,

@@ -1,0 +1,190 @@
+# Ready-to-use GitHub Actions workflow to prevent silent prompt-cache regressions
+# on your primary or backup LLM API gateway.
+#
+# Required repository secrets:
+#   CACHE_AUDIT_API_KEY   - API key for the endpoint under test (kept out of logs)
+# Optional repository variables:
+#   CACHE_AUDIT_BASE_URL  - Target HTTPS endpoint root (default: https://api.anthropic.com)
+#   CACHE_AUDIT_PROVIDER  - anthropic | openai (default: anthropic)
+#   CACHE_AUDIT_MODEL     - Model ID to probe (default: claude-sonnet-5-5)
+#
+# Supply-chain note:
+#   Pin `CACHE_AUDIT_VERSION` to an audited release (and prefer pinning the
+#   `uses:` actions below to full 40-char commit SHAs in production repos).
+
+name: Prompt Cache Regression Gate
+
+on:
+  schedule:
+    # Check every 6 hours for upstream cache pass-through regressions
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: 'Target API protocol'
+        type: choice
+        options:
+          - anthropic
+          - openai
+        required: false
+        default: 'anthropic'
+      model:
+        description: 'Model ID to probe'
+        type: string
+        required: false
+        default: 'claude-sonnet-5-5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-regression-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cache-regression-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CACHE_AUDIT_VERSION: '0.2.0'
+      AUDIT_PROVIDER: ${{ inputs.provider || vars.CACHE_AUDIT_PROVIDER || 'anthropic' }}
+      AUDIT_BASE_URL: ${{ vars.CACHE_AUDIT_BASE_URL || 'https://api.anthropic.com' }}
+      AUDIT_MODEL: ${{ inputs.model || vars.CACHE_AUDIT_MODEL || 'claude-sonnet-5-5' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate probe inputs
+        run: |
+          case "$AUDIT_PROVIDER" in
+            anthropic|openai) ;;
+            *) echo "Invalid AUDIT_PROVIDER" >&2; exit 1 ;;
+          esac
+          node --input-type=module -e '
+            const raw = process.env.AUDIT_BASE_URL || "";
+            if (/[\u0000-\u0020\u007F]/.test(raw)) {
+              console.error("AUDIT_BASE_URL must not contain whitespace or control characters");
+              process.exit(1);
+            }
+            let parsed;
+            try {
+              parsed = new URL(raw);
+            } catch {
+              console.error("AUDIT_BASE_URL is not a valid URL");
+              process.exit(1);
+            }
+            if (parsed.protocol !== "https:" || !parsed.hostname) {
+              console.error("AUDIT_BASE_URL must use https:// with a valid hostname");
+              process.exit(1);
+            }
+            if (parsed.username || parsed.password) {
+              console.error("AUDIT_BASE_URL must not embed credentials");
+              process.exit(1);
+            }
+          '
+          if ! printf '%s' "$AUDIT_MODEL" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$'; then
+            echo "Invalid AUDIT_MODEL format" >&2
+            exit 1
+          fi
+
+      - name: Run 2-turn prompt-cache pass-through gate (--strict)
+        id: probe
+        env:
+          CACHE_AUDIT_API_KEY: ${{ secrets.CACHE_AUDIT_API_KEY }}
+        run: |
+          if [ -z "$CACHE_AUDIT_API_KEY" ]; then
+            echo "Missing CACHE_AUDIT_API_KEY secret" >&2
+            exit 1
+          fi
+          if [ "$AUDIT_PROVIDER" = "anthropic" ]; then
+            export ANTHROPIC_API_KEY="$CACHE_AUDIT_API_KEY"
+          else
+            export OPENAI_API_KEY="$CACHE_AUDIT_API_KEY"
+          fi
+          unset CACHE_AUDIT_API_KEY
+
+          # Isolate npx from repository .npmrc / package.json to prevent registry hijacking
+          ISOLATED_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cacheaudit-gate.XXXXXX")"
+          trap 'rm -rf "$ISOLATED_DIR"' EXIT
+          RESULT_PATH="${GITHUB_WORKSPACE}/probe-result.json"
+          CARD_PATH="${GITHUB_WORKSPACE}/cache-audit-card.svg"
+
+          set +e
+          (
+            cd "$ISOLATED_DIR" && \
+            NPM_CONFIG_USERCONFIG=/dev/null \
+            NPM_CONFIG_GLOBALCONFIG=/dev/null \
+            NPM_CONFIG_IGNORE_SCRIPTS=true \
+            npx --yes --ignore-scripts "prompt-cache-audit@${CACHE_AUDIT_VERSION}" --probe \
+              --provider "$AUDIT_PROVIDER" \
+              --base-url "$AUDIT_BASE_URL" \
+              --model "$AUDIT_MODEL" \
+              --strict \
+              --json > "$RESULT_PATH"
+          )
+          PROBE_EXIT=$?
+          set -e
+
+          # Minimize API key lifetime before share-card and summary rendering
+          unset ANTHROPIC_API_KEY OPENAI_API_KEY
+
+          echo "probe_exit=${PROBE_EXIT}" >> "$GITHUB_OUTPUT"
+
+          if [ -s "$RESULT_PATH" ]; then
+            (
+              cd "$ISOLATED_DIR" && \
+              NPM_CONFIG_USERCONFIG=/dev/null \
+              NPM_CONFIG_GLOBALCONFIG=/dev/null \
+              NPM_CONFIG_IGNORE_SCRIPTS=true \
+              npx --yes --ignore-scripts "prompt-cache-audit@${CACHE_AUDIT_VERSION}" --share-card \
+                --input "$RESULT_PATH" \
+                --theme dark \
+                --out "$CARD_PATH"
+            ) || echo "Warning: failed to render share card from probe-result.json" >&2
+
+            RESULT_PATH="$RESULT_PATH" node --input-type=module -e '
+              import { appendFileSync, readFileSync } from "node:fs";
+              const clean = (v) => String(v ?? "unknown").replace(/[\r\n`<>|[\]]+/g, " ").trim().slice(0, 120);
+              let r;
+              try {
+                r = JSON.parse(readFileSync(process.env.RESULT_PATH, "utf8"));
+              } catch {
+                process.exit(0);
+              }
+              const m = r.metrics || {};
+              const signals = Array.isArray(r.reasons) ? r.reasons.map(clean).join(", ") : "none";
+              const lines = [
+                "## Prompt Cache Regression Gate",
+                "",
+                `- **Verdict:** \`${clean(r.verdict).toUpperCase()}\``,
+                `- **Provider / Model:** \`${clean(r.provider)}\` / \`${clean(r.resolvedModel)}\``,
+                `- **Cache Pass-Through:** ${(Number(m.cachePassThroughRatio || 0) * 100).toFixed(1)}%`,
+                `- **Effective Cost Multiplier:** ${Number(m.effectiveInputMultiplier ?? 1).toFixed(2)}x`,
+                `- **TTFT (T1 -> T2):** ${Math.round(m.ttftTurn1Ms ?? 0)} ms -> ${Math.round(m.ttftTurn2Ms ?? 0)} ms`,
+                `- **Signals:** ${signals || "none"}`,
+              ];
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+            ' || true
+          fi
+
+          # Exit non-zero on warn (1) or skimming (2)
+          exit "$PROBE_EXIT"
+
+      - name: Upload probe JSON & SVG audit card
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prompt-cache-audit-report
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            probe-result.json
+            cache-audit-card.svg

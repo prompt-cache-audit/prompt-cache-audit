@@ -6,13 +6,17 @@ import {
   sign as cryptoSign,
   verify as cryptoVerify,
 } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { sanitizeText } from './redact.mjs';
 
 // RFC 8410 ASN.1 DER prefixes for raw 32-byte Ed25519 private (PKCS#8) and public (SPKI) keys.
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const PRIVATE_PEM_PATTERN = /BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY/i;
+const MAX_CANONICAL_DEPTH = 64;
+const MAX_RECEIPT_FILE_BYTES = 1024 * 1024;
+const MAX_PUBKEY_FILE_BYTES = 256 * 1024;
+const DEFAULT_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 function rejectIfPrivateKeyPem(text) {
   if (PRIVATE_PEM_PATTERN.test(text)) {
@@ -28,16 +32,31 @@ function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function sortForJson(value) {
+function sortForJson(value, depth = 0) {
+  if (depth > MAX_CANONICAL_DEPTH) {
+    throw new Error(`Receipt payload nesting depth exceeds limit (${MAX_CANONICAL_DEPTH})`);
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error('Non-finite numbers (NaN/Infinity) are not allowed in canonical JSON');
+    }
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (typeof value === 'bigint') {
+    throw new Error('BigInt values are not allowed in canonical JSON');
+  }
   if (Array.isArray(value)) {
-    return value.map(sortForJson);
+    return value.map((item) => sortForJson(item, depth + 1));
   }
   if (value && typeof value === 'object') {
+    if (typeof value.toJSON === 'function') {
+      return sortForJson(value.toJSON(), depth + 1);
+    }
     const out = Object.create(null);
     for (const k of Object.keys(value).sort()) {
       const v = value[k];
       if (v !== undefined) {
-        out[k] = sortForJson(v);
+        out[k] = sortForJson(v, depth + 1);
       }
     }
     return out;
@@ -99,7 +118,7 @@ export function decodeEd25519Signature(signature) {
   return null;
 }
 
-function finalizePublicKeyObject(keyObject) {
+function finalizePublicKeyObject(keyObject, { includePem = true } = {}) {
   if (!(keyObject instanceof KeyObject) || keyObject.type !== 'public') {
     throw new Error('Ed25519 public key must be a public KeyObject');
   }
@@ -117,7 +136,9 @@ function finalizePublicKeyObject(keyObject) {
   }
   const raw32 = spkiDer.subarray(spkiDer.length - 32);
   const publicKeyHex = raw32.toString('hex');
-  const publicKeySpkiPem = keyObject.export({ format: 'pem', type: 'spki' }).toString().trim();
+  const publicKeySpkiPem = includePem
+    ? keyObject.export({ format: 'pem', type: 'spki' }).toString().trim()
+    : null;
   const keyId = sha256Hex(raw32).slice(0, 16);
   return {
     keyObject,
@@ -127,7 +148,10 @@ function finalizePublicKeyObject(keyObject) {
   };
 }
 
-function parsePublicKeyObject(obj, keyIdHint) {
+function parsePublicKeyObject(obj, keyIdHint, finalizeOpts, depth = 0) {
+  if (depth > 16) {
+    throw new Error('Ed25519 public key descriptor nesting depth exceeded');
+  }
   if (!isPlainObject(obj)) {
     throw new Error('Invalid Ed25519 public key descriptor');
   }
@@ -145,30 +169,31 @@ function parsePublicKeyObject(obj, keyIdHint) {
       throw new Error('Invalid Ed25519 JWK "x" public key coordinate');
     }
     const der = Buffer.concat([ED25519_SPKI_PREFIX, raw32]);
-    return finalizePublicKeyObject(createPublicKey({ key: der, format: 'der', type: 'spki' }));
+    return finalizePublicKeyObject(createPublicKey({ key: der, format: 'der', type: 'spki' }), finalizeOpts);
   }
 
   // Gateway key descriptor fields
+  const subOpts = { keyId: keyIdHint, includePem: finalizeOpts?.includePem, _depth: depth + 1 };
   if (typeof obj.publicKeySpkiPem === 'string' && obj.publicKeySpkiPem.trim()) {
-    return parseEd25519PublicKey(obj.publicKeySpkiPem, { keyId: keyIdHint });
+    return parseEd25519PublicKey(obj.publicKeySpkiPem, subOpts);
   }
   if (typeof obj.publicKeyHex === 'string' && obj.publicKeyHex.trim()) {
-    return parseEd25519PublicKey(obj.publicKeyHex, { keyId: keyIdHint });
+    return parseEd25519PublicKey(obj.publicKeyHex, subOpts);
   }
   if (typeof obj.publicKey === 'string' && obj.publicKey.trim()) {
-    return parseEd25519PublicKey(obj.publicKey, { keyId: keyIdHint });
+    return parseEd25519PublicKey(obj.publicKey, subOpts);
   }
   if (isPlainObject(obj.publicKey)) {
-    return parsePublicKeyObject(obj.publicKey, keyIdHint);
+    return parsePublicKeyObject(obj.publicKey, keyIdHint, finalizeOpts, depth + 1);
   }
   if (isPlainObject(obj.receiptPublicKey)) {
-    return parsePublicKeyObject(obj.receiptPublicKey, keyIdHint);
+    return parsePublicKeyObject(obj.receiptPublicKey, keyIdHint, finalizeOpts, depth + 1);
   }
   if (typeof obj.receiptPublicKey === 'string' && obj.receiptPublicKey.trim()) {
-    return parseEd25519PublicKey(obj.receiptPublicKey, { keyId: keyIdHint });
+    return parseEd25519PublicKey(obj.receiptPublicKey, subOpts);
   }
   if (isPlainObject(obj.receipt)) {
-    return parsePublicKeyObject(obj.receipt, keyIdHint);
+    return parsePublicKeyObject(obj.receipt, keyIdHint, finalizeOpts, depth + 1);
   }
 
   // JWKS / multi-key set
@@ -176,7 +201,7 @@ function parsePublicKeyObject(obj, keyIdHint) {
     const candidates = [];
     for (const entry of obj.keys) {
       try {
-        const parsed = parseEd25519PublicKey(entry, { keyId: keyIdHint });
+        const parsed = parseEd25519PublicKey(entry, subOpts);
         const explicitId =
           isPlainObject(entry) && typeof (entry.kid || entry.keyId) === 'string'
             ? String(entry.kid || entry.keyId).trim()
@@ -212,21 +237,26 @@ function parsePublicKeyObject(obj, keyIdHint) {
  * 32-byte base64url/base64 raw key, JWK, or gateway well-known key descriptor JSON.
  */
 export function parseEd25519PublicKey(input, options = {}) {
+  const depth = typeof options._depth === 'number' ? options._depth : 0;
+  if (depth > 16) {
+    throw new Error('Ed25519 public key descriptor nesting depth exceeded');
+  }
   const keyIdHint = typeof options.keyId === 'string' ? options.keyId.trim() : undefined;
+  const finalizeOpts = { includePem: options.includePem !== false };
 
   if (input instanceof KeyObject) {
-    return finalizePublicKeyObject(input);
+    return finalizePublicKeyObject(input, finalizeOpts);
   }
   if (Buffer.isBuffer(input) || input instanceof Uint8Array) {
     const buf = Buffer.from(input);
     if (buf.length === 32) {
       const der = Buffer.concat([ED25519_SPKI_PREFIX, buf]);
-      return finalizePublicKeyObject(createPublicKey({ key: der, format: 'der', type: 'spki' }));
+      return finalizePublicKeyObject(createPublicKey({ key: der, format: 'der', type: 'spki' }), finalizeOpts);
     }
-    return finalizePublicKeyObject(createPublicKey({ key: buf, format: 'der', type: 'spki' }));
+    return finalizePublicKeyObject(createPublicKey({ key: buf, format: 'der', type: 'spki' }), finalizeOpts);
   }
   if (isPlainObject(input)) {
-    return parsePublicKeyObject(input, keyIdHint);
+    return parsePublicKeyObject(input, keyIdHint, finalizeOpts, depth);
   }
   if (typeof input !== 'string' || !input.trim()) {
     throw new Error('Missing Ed25519 public key');
@@ -236,7 +266,7 @@ export function parseEd25519PublicKey(input, options = {}) {
   rejectIfPrivateKeyPem(s);
 
   if (s.includes('BEGIN PUBLIC KEY')) {
-    return finalizePublicKeyObject(createPublicKey(s));
+    return finalizePublicKeyObject(createPublicKey(s), finalizeOpts);
   }
 
   if (s.startsWith('{')) {
@@ -246,13 +276,13 @@ export function parseEd25519PublicKey(input, options = {}) {
     } catch {
       throw new Error('Invalid JSON in Ed25519 public key input');
     }
-    return parsePublicKeyObject(parsed, keyIdHint);
+    return parsePublicKeyObject(parsed, keyIdHint, finalizeOpts, depth + 1);
   }
 
   const raw32 = decodeRaw32Bytes(s);
   if (raw32) {
     const der = Buffer.concat([ED25519_SPKI_PREFIX, raw32]);
-    return finalizePublicKeyObject(createPublicKey({ key: der, format: 'der', type: 'spki' }));
+    return finalizePublicKeyObject(createPublicKey({ key: der, format: 'der', type: 'spki' }), finalizeOpts);
   }
 
   throw new Error(
@@ -392,7 +422,10 @@ function makeFailure(reason, summary, extra = {}) {
  * Never makes network calls and never auto-trusts a public key embedded inside an untrusted receipt.
  */
 export function verifyReceipt(receipt, publicKeyInput, options = {}) {
-  const secrets = Array.isArray(options.secrets) ? options.secrets : [];
+  const secrets =
+    options.secrets && (options.secrets.__secretPlan === true || Array.isArray(options.secrets))
+      ? options.secrets
+      : [];
 
   if (!isPlainObject(receipt)) {
     return makeFailure('invalid_receipt_format', 'Receipt must be a JSON object.');
@@ -432,14 +465,32 @@ export function verifyReceipt(receipt, publicKeyInput, options = {}) {
         : undefined;
 
   let parsedKey;
-  try {
-    parsedKey = parseEd25519PublicKey(publicKeyInput, { keyId: keyIdHint });
-  } catch (err) {
-    return makeFailure(
-      'invalid_public_key',
-      sanitizeText(err?.message || 'Invalid Ed25519 public key.', secrets),
-      meta
-    );
+  const keyCache = options._parsedKeyCache instanceof Map ? options._parsedKeyCache : null;
+  const hintKey = keyIdHint || '';
+  if (keyCache) {
+    const perInput = keyCache.get(publicKeyInput);
+    if (perInput) {
+      parsedKey = perInput.get(hintKey);
+    }
+  }
+  if (!parsedKey) {
+    try {
+      parsedKey = parseEd25519PublicKey(publicKeyInput, { keyId: keyIdHint, includePem: false });
+    } catch (err) {
+      return makeFailure(
+        'invalid_public_key',
+        sanitizeText(err?.message || 'Invalid Ed25519 public key.', secrets),
+        meta
+      );
+    }
+    if (keyCache) {
+      let perInput = keyCache.get(publicKeyInput);
+      if (!perInput) {
+        perInput = new Map();
+        keyCache.set(publicKeyInput, perInput);
+      }
+      perInput.set(hintKey, parsedKey);
+    }
   }
 
   // Enforce strict keyId binding whenever keyId is present in envelope, payload, or options.
@@ -498,16 +549,27 @@ export function verifyReceipt(receipt, publicKeyInput, options = {}) {
     );
   }
 
+  const sigCache = options._verifiedSigCache instanceof Map ? options._verifiedSigCache : null;
+  const sigCacheKey = sigCache
+    ? `${parsedKey.publicKeyHex}\0${receipt.signature.trim()}\0${canonicalPayload}`
+    : null;
   let sigOk = false;
-  try {
-    sigOk = cryptoVerify(
-      null,
-      Buffer.from(canonicalPayload, 'utf8'),
-      parsedKey.keyObject,
-      sigBuf
-    );
-  } catch {
-    sigOk = false;
+  if (sigCache && sigCache.has(sigCacheKey)) {
+    sigOk = sigCache.get(sigCacheKey);
+  } else {
+    try {
+      sigOk = cryptoVerify(
+        null,
+        Buffer.from(canonicalPayload, 'utf8'),
+        parsedKey.keyObject,
+        sigBuf
+      );
+    } catch {
+      sigOk = false;
+    }
+    if (sigCache) {
+      sigCache.set(sigCacheKey, sigOk);
+    }
   }
 
   if (!sigOk) {
@@ -519,64 +581,78 @@ export function verifyReceipt(receipt, publicKeyInput, options = {}) {
   }
 
   // Optional cross-binding against an audit report when the receipt explicitly asserts matching fields.
+  // Fail closed if the receipt asserts a field and the report omits it or presents a mismatched value.
   const report = isPlainObject(options.report) ? options.report : null;
   if (report) {
-    if (
-      typeof receipt.payload.mode === 'string' &&
-      typeof report.mode === 'string' &&
-      receipt.payload.mode !== report.mode
-    ) {
-      return makeFailure(
-        'receipt_report_mismatch',
-        `Receipt mode "${receipt.payload.mode}" does not match report mode "${report.mode}".`,
-        { ...meta, keyId: parsedKey.keyId }
-      );
+    if (typeof receipt.payload.mode === 'string' && receipt.payload.mode.trim()) {
+      if (typeof report.mode !== 'string' || receipt.payload.mode !== report.mode) {
+        return makeFailure(
+          'receipt_report_mismatch',
+          `Receipt mode "${receipt.payload.mode}" does not match report mode "${String(report.mode ?? '')}".`,
+          { ...meta, keyId: parsedKey.keyId }
+        );
+      }
     }
-    if (
-      typeof receipt.payload.probeRunId === 'string' &&
-      typeof report.probeRunId === 'string' &&
-      receipt.payload.probeRunId !== report.probeRunId
-    ) {
-      return makeFailure(
-        'receipt_report_mismatch',
-        'Receipt probeRunId does not match the audited probe run.',
-        { ...meta, keyId: parsedKey.keyId }
-      );
+    if (typeof receipt.payload.probeRunId === 'string' && receipt.payload.probeRunId.trim()) {
+      if (typeof report.probeRunId !== 'string' || receipt.payload.probeRunId !== report.probeRunId) {
+        return makeFailure(
+          'receipt_report_mismatch',
+          'Receipt probeRunId does not match the audited probe run.',
+          { ...meta, keyId: parsedKey.keyId }
+        );
+      }
     }
-    if (
-      typeof receipt.payload.verdict === 'string' &&
-      typeof report.verdict === 'string' &&
-      receipt.payload.verdict !== report.verdict
-    ) {
-      return makeFailure(
-        'receipt_report_mismatch',
-        `Receipt verdict "${receipt.payload.verdict}" does not match report verdict "${report.verdict}".`,
-        { ...meta, keyId: parsedKey.keyId }
-      );
+    if (typeof receipt.payload.verdict === 'string' && receipt.payload.verdict.trim()) {
+      if (typeof report.verdict !== 'string' || receipt.payload.verdict !== report.verdict) {
+        return makeFailure(
+          'receipt_report_mismatch',
+          `Receipt verdict "${receipt.payload.verdict}" does not match report verdict "${String(report.verdict ?? '')}".`,
+          { ...meta, keyId: parsedKey.keyId }
+        );
+      }
     }
     if (
       typeof receipt.payload.keyFingerprint === 'string' &&
-      typeof report.keyFingerprint === 'string' &&
-      receipt.payload.keyFingerprint.startsWith('sha256:') &&
-      report.keyFingerprint.startsWith('sha256:') &&
-      receipt.payload.keyFingerprint !== report.keyFingerprint
+      receipt.payload.keyFingerprint.startsWith('sha256:')
     ) {
-      return makeFailure(
-        'key_fingerprint_mismatch',
-        'Receipt keyFingerprint does not match the audited API key fingerprint.',
-        { ...meta, keyId: parsedKey.keyId }
-      );
+      if (
+        typeof report.keyFingerprint !== 'string' ||
+        !report.keyFingerprint.startsWith('sha256:') ||
+        receipt.payload.keyFingerprint !== report.keyFingerprint
+      ) {
+        return makeFailure(
+          'key_fingerprint_mismatch',
+          'Receipt keyFingerprint does not match the audited API key fingerprint.',
+          { ...meta, keyId: parsedKey.keyId }
+        );
+      }
     }
   }
 
-  // Optional max-age freshness check.
+  // Optional max-age freshness check (also rejects future-dated timestamps beyond clock skew).
   if (typeof options.maxAgeMs === 'number' && Number.isFinite(options.maxAgeMs) && options.maxAgeMs > 0) {
-    const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
+    const nowMs =
+      typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+        ? options.nowMs
+        : Date.now();
+    const maxFutureSkewMs =
+      typeof options.maxFutureSkewMs === 'number' &&
+      Number.isFinite(options.maxFutureSkewMs) &&
+      options.maxFutureSkewMs >= 0
+        ? options.maxFutureSkewMs
+        : DEFAULT_MAX_FUTURE_SKEW_MS;
     const issuedMs = meta.issuedAt ? Date.parse(meta.issuedAt) : NaN;
     if (Number.isNaN(issuedMs) || nowMs - issuedMs > options.maxAgeMs) {
       return makeFailure(
         'receipt_expired',
         'Receipt timestamp is missing or older than the allowed verification window.',
+        { ...meta, keyId: parsedKey.keyId }
+      );
+    }
+    if (issuedMs - nowMs > maxFutureSkewMs) {
+      return makeFailure(
+        'receipt_future_timestamp',
+        'Receipt timestamp is too far in the future for the allowed verification window.',
         { ...meta, keyId: parsedKey.keyId }
       );
     }
@@ -624,6 +700,13 @@ export function loadReceiptFromFileOrJson(input) {
       const hint = canStatPath && trimmed.length <= 160 ? `: ${trimmed}` : '';
       throw new Error(`Receipt file not found${hint}`);
     }
+    const stat = statSync(trimmed);
+    if (!stat.isFile()) {
+      throw new Error('Receipt path must point to a regular file');
+    }
+    if (stat.size > MAX_RECEIPT_FILE_BYTES) {
+      throw new Error(`Receipt file exceeds maximum allowed size (${MAX_RECEIPT_FILE_BYTES} bytes)`);
+    }
     rawJson = readFileSync(trimmed, 'utf8');
   }
 
@@ -665,6 +748,13 @@ export function loadPublicKeyFromFileOrString(input) {
 
   const canStatPath = !trimmed.includes('\0') && !trimmed.includes('\n') && !trimmed.includes('\r');
   if (canStatPath && existsSync(trimmed)) {
+    const stat = statSync(trimmed);
+    if (!stat.isFile()) {
+      throw new Error('Public key path must point to a regular file');
+    }
+    if (stat.size > MAX_PUBKEY_FILE_BYTES) {
+      throw new Error(`Public key file exceeds maximum allowed size (${MAX_PUBKEY_FILE_BYTES} bytes)`);
+    }
     const fileContent = readFileSync(trimmed, 'utf8').trim();
     rejectIfPrivateKeyPem(fileContent);
     return fileContent;

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 const GENERIC_KEY_TRIGGER_RE =
-  /authorization|api[_-]?key|sk-|bearer|basic|gh[pousr]_|AKIA|eyJ|PRIVATE KEY/i;
+  /authorization|api[_-]?key|sk-|sk_(?:live|test)_|pk_(?:live|test)_|bearer|basic|gh[pousr]_|github_pat_|AKIA|AIza|eyJ|PRIVATE KEY|x-goog-api-key|ocp-apim-subscription-key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?secret|password|passwd|token["']?\s*[:=]|:\/\/[^/\s]*@/i;
 
 const PEM_PRIVATE_KEY_RE = new RegExp(
   '-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}[\\s\\S]*?-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}',
@@ -14,23 +14,35 @@ const GENERIC_KEY_RULES = [
     replace: '[REDACTED]',
   },
   {
+    re: /([a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+:[^/@\s]+)@/gi,
+    replace: '$1[REDACTED]@',
+  },
+  {
     re: /(authorization["']?\s*[:=]\s*["']?\s*(?:bearer|basic)\s+)[^\s"',;&}]+/gi,
     replace: '$1[REDACTED]',
   },
   {
-    re: /(x-api-key["']?\s*[:=]\s*["']?)[^\s"',;&}]+/gi,
+    re: /((?:x-api-key|x-goog-api-key|ocp-apim-subscription-key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?secret|password|passwd)["']?\s*[:=]\s*["']?)[^\s"',;&}]+/gi,
     replace: '$1[REDACTED]',
   },
   {
-    re: /(api[_-]?key["']?\s*[:=]\s*["']?)[^\s"',;&}]+/gi,
-    replace: '$1[REDACTED]',
+    re: /(^|[\s?&;,{"'])(token["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}/gi,
+    replace: '$1$2[REDACTED]',
   },
   {
     re: /(?<![A-Za-z0-9-])sk-[A-Za-z0-9_-]{8,}\b/g,
     replace: '[REDACTED]',
   },
   {
-    re: /(?<![A-Za-z0-9-])gh[pousr]_[A-Za-z0-9]{20,}\b/g,
+    re: /(?<![A-Za-z0-9_-])(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+    replace: '[REDACTED]',
+  },
+  {
+    re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}\b/g,
+    replace: '[REDACTED]',
+  },
+  {
+    re: /(?<![A-Za-z0-9-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
     replace: '[REDACTED]',
   },
   {
@@ -42,7 +54,11 @@ const GENERIC_KEY_RULES = [
     replace: '[REDACTED]',
   },
   {
-    re: /\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{12,}/gi,
+    re: /\b(bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+    replace: '$1$2[REDACTED]',
+  },
+  {
+    re: /\b(basic)(\s+)[A-Za-z0-9._~+/=-]{12,}/gi,
     replace: '$1$2[REDACTED]',
   },
 ];
@@ -78,7 +94,6 @@ function buildSecretVariants(secret) {
     }
   };
 
-  // URL percent-encoding variants (standard, RFC 3986, lowercase hex, form-urlencoded)
   const uriEnc = encodeURIComponent(secret);
   add(uriEnc);
   add(uriEnc.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()));
@@ -88,7 +103,6 @@ function buildSecretVariants(secret) {
   const formEnc = new URLSearchParams({ k: secret }).toString().slice(2);
   add(formEnc);
 
-  // JSON string escaping variants (standard, escaped forward slash, Go/HTML-safe \u00xx)
   const jsonEsc = JSON.stringify(secret).slice(1, -1);
   add(jsonEsc);
   const jsonSlashEsc = jsonEsc.replace(/\//g, '\\/');
@@ -97,7 +111,6 @@ function buildSecretVariants(secret) {
   add(htmlSafeEsc);
   add(htmlSafeEsc.replace(/\//g, '\\/'));
 
-  // Base64 / Base64url encodings for secrets long enough to avoid false positives
   if (secret.length >= 6) {
     const buf = Buffer.from(secret, 'utf8');
     const b64 = buf.toString('base64');
@@ -174,10 +187,6 @@ function isSecretPlan(value) {
   );
 }
 
-/**
- * Pre-compile a per-operation secret redaction plan without retaining secrets globally.
- * Preserves exact longest-secret-first, longest-variant-first replacement order.
- */
 export function compileSecretSanitizer(secrets = [], { buildQuickRe = true } = {}) {
   if (isSecretPlan(secrets)) {
     return secrets;
@@ -222,10 +231,6 @@ export function compileSecretSanitizer(secrets = [], { buildQuickRe = true } = {
   };
 }
 
-/**
- * Extend an existing secret plan with additional per-item secrets without recomputing
- * variants for secrets already present in basePlan.
- */
 export function extendSecretSanitizer(basePlan, extraSecrets) {
   const base = isSecretPlan(basePlan) ? basePlan : compileSecretSanitizer(basePlan);
   if (!extraSecrets || extraSecrets.length === 0) {
@@ -273,10 +278,6 @@ export function extendSecretSanitizer(basePlan, extraSecrets) {
   };
 }
 
-/**
- * Produce a non-reversible short fingerprint of an API key for audit logs.
- * Never reveals any substring of the original secret.
- */
 export function fingerprintSecret(secret) {
   if (typeof secret !== 'string' || secret.length === 0) {
     return null;
@@ -285,9 +286,6 @@ export function fingerprintSecret(secret) {
   return `sha256:${digest}`;
 }
 
-/**
- * Mask a secret without echoing any raw portion of it.
- */
 export function redactSecret(secret) {
   if (typeof secret !== 'string' || secret.length === 0) {
     return '[EMPTY]';
@@ -295,9 +293,6 @@ export function redactSecret(secret) {
   return `[REDACTED len=${secret.length} ${fingerprintSecret(secret)}]`;
 }
 
-/**
- * Remove known secrets and common auth token patterns from arbitrary text.
- */
 export function sanitizeText(input, secrets = []) {
   if (typeof input !== 'string') {
     return '';
@@ -336,9 +331,12 @@ export function sanitizeText(input, secrets = []) {
   return output;
 }
 
-/**
- * Strip embedded URL credentials and sensitive query/fragment parameters before logging.
- */
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function parseSafeJson(text) {
+  return JSON.parse(text, (key, value) => (FORBIDDEN_JSON_KEYS.has(key) ? undefined : value));
+}
+
 export function sanitizeUrl(rawUrl, secrets = []) {
   try {
     const parsed = new URL(rawUrl);
@@ -378,14 +376,10 @@ export function sanitizeUrl(rawUrl, secrets = []) {
   }
 }
 
-/**
- * Validate that a target URL uses http(s) and does not embed credentials.
- */
 export function validateEndpointUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     throw new Error('Invalid endpoint URL: expected a non-empty http(s) URL');
   }
-  // Reject control characters and backslashes before WHATWG URL silently strips/rewrites them.
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001F\u007F\\]/.test(rawUrl)) {
     throw new Error(`Invalid endpoint URL: ${sanitizeUrl(rawUrl)}`);

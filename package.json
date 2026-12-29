@@ -1,6 +1,6 @@
 {
   "name": "prompt-cache-audit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local prompt-cache pass-through probe and ~/.claude + ~/.codex usage log analyzer",
   "license": "MIT",
   "type": "module",
@@ -20,7 +20,10 @@
     "./pricing": "./src/pricing.mjs",
     "./redact": "./src/redact.mjs",
     "./receipt": "./src/receipt.mjs",
-    "./share-card": "./src/share-card.mjs"
+    "./share-card": "./src/share-card.mjs",
+    "./trust": "./src/trust.mjs",
+    "./badge": "./src/badge.mjs",
+    "./leaderboard-html": "./src/leaderboard-html.mjs"
   },
   "repository": {
     "type": "git",

@@ -1,0 +1,476 @@
+name: release-oidc
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: npm-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: npm-release
+
+    steps:
+      - name: Checkout immutable tag
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Enforce OIDC-only release prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for variable_name in NPM_TOKEN NODE_AUTH_TOKEN; do
+            if [[ -n "${!variable_name:-}" ]]; then
+              echo "$variable_name must be unset"
+              exit 1
+            fi
+          done
+
+          npm install --global npm@11.5.1 --no-audit --no-fund
+
+          node - <<'NODE'
+          const { execFileSync } = require("node:child_process");
+
+          const npmVersion = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+          const match = /^(\d+)\.(\d+)\.(\d+)/.exec(npmVersion);
+          if (!match) {
+            throw new Error(`Invalid npm version: ${npmVersion}`);
+          }
+          const [major, minor, patch] = match.slice(1).map(Number);
+          if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
+            throw new Error(`npm >= 11.5.1 required, found ${major}.${minor}.${patch}`);
+          }
+
+          if (Number(process.versions.node.split(".")[0]) !== 24) {
+            throw new Error(`Node.js 24 required, found ${process.versions.node}`);
+          }
+          NODE
+
+      - name: Verify tag and package identity
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const cp = require("node:child_process");
+
+          const SEMVER_TAG_RE =
+            /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+
+          const ref = process.env.GITHUB_REF || "";
+          const tag = process.env.GITHUB_REF_NAME || "";
+          const sha = process.env.GITHUB_SHA || "";
+          const outputPath = process.env.GITHUB_OUTPUT || "";
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+
+          const match = SEMVER_TAG_RE.exec(tag);
+          if (!match) {
+            throw new Error(`Invalid SemVer 2.0.0 release tag: ${tag}`);
+          }
+          if (ref !== `refs/tags/${tag}`) {
+            throw new Error(`Unexpected release ref: ${ref}`);
+          }
+          if (pkg.name !== "prompt-cache-audit") {
+            throw new Error(`Unexpected package name: ${pkg.name}`);
+          }
+          if (`v${pkg.version}` !== tag) {
+            throw new Error(`package.json version ${pkg.version} does not match ${tag}`);
+          }
+          if (!outputPath) {
+            throw new Error("GITHUB_OUTPUT is required");
+          }
+
+          const tagCommit = cp.execFileSync(
+            "git",
+            ["rev-parse", `${tag}^{commit}`],
+            { encoding: "utf8" }
+          ).trim();
+
+          if (tagCommit !== sha) {
+            throw new Error(`Tag ${tag} resolves to ${tagCommit}, expected ${sha}`);
+          }
+
+          const distTag = match[4] ? "next" : "latest";
+          const registryVersion = tag.slice(1).replace(/\+.*$/, "");
+          fs.appendFileSync(
+            outputPath,
+            `dist_tag=${distTag}\nregistry_version=${registryVersion}\n`,
+            "utf8"
+          );
+          console.log(`tag=${tag} dist_tag=${distTag} registry_version=${registryVersion}`);
+          NODE
+
+      - name: Verify zero dependencies or frozen lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          has_deps="$(node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const fields = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
+            const count = fields.reduce((sum, key) => sum + Object.keys(pkg[key] || {}).length, 0);
+            process.stdout.write(count > 0 ? "yes" : "no");
+          ')"
+
+          if [[ "$has_deps" == "yes" ]]; then
+            test -f package-lock.json
+            npm ci --ignore-scripts --no-audit --no-fund
+            git diff --exit-code -- package.json package-lock.json
+          else
+            echo "Zero dependencies verified across all dependency fields."
+          fi
+
+      # Commercial brand air-gap across all git-tracked files is enforced by npm test (test/q1-2027-cliff-detector.test.mjs).
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test
+
+      - name: Run six-gateway benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          benchmark_log="$RUNNER_TEMP/six-gateway-benchmark.log"
+          node benchmarks/six-gateway-benchmark.mjs | tee "$benchmark_log"
+
+          node - "$benchmark_log" <<'NODE'
+          const fs = require("node:fs");
+
+          const report = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const rows = Array.isArray(report.rows) ? report.rows : [];
+          if (
+            report.correct !== 6 ||
+            report.total !== 6 ||
+            report.accuracy !== 1 ||
+            rows.length !== 6 ||
+            !rows.every((row) => row && row.match === true)
+          ) {
+            throw new Error(`Six-gateway benchmark did not score 6/6: ${JSON.stringify(report)}`);
+          }
+          console.log("six-gateway benchmark: 6/6");
+          NODE
+
+      - name: Whole-repository clean-domain air-gap check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const cp = require("node:child_process");
+
+          const denyPatterns = [
+            new RegExp(["ng", "rok(?:[.-]|$)"].join(""), "i"),
+            new RegExp(["request", "bin"].join(""), "i"),
+            new RegExp(["webhook", "\\.site"].join(""), "i"),
+            new RegExp(["inter", "actsh"].join(""), "i"),
+            new RegExp(["burp", "collaborator"].join(""), "i"),
+            new RegExp(["oast\\.", "(?:fun|live|pro)"].join(""), "i"),
+            new RegExp(["canary", "tokens"].join(""), "i"),
+            new RegExp(["pipedream", "\\.net"].join(""), "i"),
+            new RegExp(["transfer", "\\.sh"].join(""), "i"),
+          ];
+
+          const files = cp.execFileSync("git", ["ls-files", "-z"]).toString("utf8").split("\0").filter(Boolean);
+          const hits = [];
+          for (const rel of files) {
+            const st = fs.lstatSync(rel);
+            if (!st.isFile()) continue;
+            const buf = fs.readFileSync(rel);
+            if (buf.includes(0)) continue;
+            const text = buf.toString("utf8");
+            for (const re of denyPatterns) {
+              if (re.test(text)) {
+                hits.push(`${rel} matched ${re}`);
+              }
+            }
+          }
+
+          if (hits.length > 0) {
+            console.error(hits.join("\n"));
+            console.error("clean-domain air-gap hits: non-zero");
+            process.exit(1);
+          }
+          console.log("clean-domain air-gap hits: 0");
+          NODE
+
+      - name: Verify npm pack contents and size
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          pack_json="$RUNNER_TEMP/npm-pack.json"
+          npm pack --dry-run --json > "$pack_json"
+
+          node - "$pack_json" <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const MAX_TARBALL_BYTES = 97280;
+          const result = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const pack = Array.isArray(result) ? result[0] : result;
+          const size = Number(pack.size);
+          const files = (pack.files ?? []).map((file) => String(file.path ?? file));
+
+          if (!Number.isInteger(size) || size <= 0 || size > MAX_TARBALL_BYTES) {
+            throw new Error(`Tarball size must be <= ${MAX_TARBALL_BYTES} bytes, found ${size}`);
+          }
+          if (files.length === 0) {
+            throw new Error("Tarball must not be empty");
+          }
+
+          const allowedExact = new Set(["package.json", "README.md", "LICENSE"]);
+          const allowedPrefixes = ["bin/", "src/"];
+          const forbidden = /(^|\/)(?:\.env(?:\..*)?|\.github|\.npmrc|test|npm-debug\.log|(?:scratch|tmp|temp)(?:[._-].*)?|.*\.(?:pem|key|log|tmp|bak|swp)|\.DS_Store)(\/|$)/i;
+
+          const leaked = files.filter((file) => forbidden.test(file));
+          if (leaked.length > 0) {
+            throw new Error(`Forbidden tarball files: ${leaked.join(", ")}`);
+          }
+
+          const unexpected = files.filter(
+            (file) => !allowedExact.has(file) && !allowedPrefixes.some((prefix) => file.startsWith(prefix))
+          );
+          if (unexpected.length > 0) {
+            throw new Error(`Unexpected tarball files: ${unexpected.join(", ")}`);
+          }
+
+          const contentDenyPatterns = [
+            new RegExp(["ng", "rok(?:[.-]|$)"].join(""), "i"),
+            new RegExp(["request", "bin"].join(""), "i"),
+            new RegExp(["webhook", "\\.site"].join(""), "i"),
+            new RegExp(["inter", "actsh"].join(""), "i"),
+            new RegExp(["burp", "collaborator"].join(""), "i"),
+            new RegExp(["oast\\.", "(?:fun|live|pro)"].join(""), "i"),
+            new RegExp(["canary", "tokens"].join(""), "i"),
+            new RegExp(["pipedream", "\\.net"].join(""), "i"),
+            new RegExp(["transfer", "\\.sh"].join(""), "i"),
+            new RegExp(["bh", "b", "tc"].join(""), "i"),
+            new RegExp(["sa", "ts", "4", "to", "ke", "ns"].join(""), "i"),
+            new RegExp(["be", "i", "ha", "i"].join(""), "i"),
+            new RegExp(["ka", "\\.", "b", "h"].join(""), "i"),
+            /\u5317\u6d77/,
+            /\u4e2d\u8f6c\u7ad9/,
+            new RegExp(
+              `\\b(?:${["ref", "erral"].join("")}|${["cou", "pon"].join("")}|${["pro", "mo"].join("")}[_-]?${["co", "de"].join("")})\\b`,
+              "i"
+            ),
+            /\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b/,
+            /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+            /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+            /\bAKIA[0-9A-Z]{16}\b/,
+            /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+          ];
+          const confusableMap = {
+            "\u0430": "a", "\u0410": "a", "\u03b1": "a", "\u0391": "a",
+            "\u0432": "b", "\u0412": "b", "\u03b2": "b", "\u0392": "b",
+            "\u0441": "c", "\u0421": "c", "\u04bd": "c", "\u03f2": "c", "\u03f9": "c",
+            "\u0435": "e", "\u0415": "e", "\u0454": "e", "\u03b5": "e", "\u0395": "e",
+            "\u043d": "h", "\u041d": "h", "\u04bb": "h", "\u04ba": "h", "\u03b7": "h", "\u0397": "h",
+            "\u0456": "i", "\u0406": "i", "\u03b9": "i", "\u0399": "i",
+            "\u0458": "j", "\u0408": "j", "\u03f3": "j", "\u037f": "j",
+            "\u043a": "k", "\u041a": "k", "\u03ba": "k", "\u039a": "k",
+            "\u04cf": "l", "\u04c0": "l",
+            "\u043c": "m", "\u041c": "m", "\u03bc": "m", "\u039c": "m",
+            "\u03bd": "n", "\u039d": "n",
+            "\u043e": "o", "\u041e": "o", "\u03bf": "o", "\u039f": "o",
+            "\u0440": "p", "\u0420": "p", "\u03c1": "p", "\u03a1": "p",
+            "\u0455": "s", "\u0405": "s", "\u03c2": "s", "\u03c3": "s",
+            "\u0442": "t", "\u0422": "t", "\u03c4": "t", "\u03a4": "t",
+            "\u0443": "y", "\u0423": "y", "\u03c5": "u", "\u03a5": "u",
+            "\u0445": "x", "\u0425": "x", "\u03c7": "x", "\u03a7": "x",
+          };
+          const confusableRe = new RegExp(`[${Object.keys(confusableMap).join("")}]`, "g");
+          const stripIgnorablesRe = /[\p{Cf}\p{Cc}\p{Co}\p{Mn}\p{Me}]/gu;
+          const normalizeText = (text) =>
+            text
+              .normalize("NFKD")
+              .replace(stripIgnorablesRe, "")
+              .toLowerCase()
+              .replace(confusableRe, (ch) => confusableMap[ch] ?? ch);
+
+          const scanText = (text, label, hits) => {
+            const cleaned = text.replace(/\0/g, "");
+            const candidates = [text, cleaned, normalizeText(text), normalizeText(cleaned)];
+            for (const re of contentDenyPatterns) {
+              if (candidates.some((c) => re.test(c))) {
+                hits.push(`${label} matched ${re}`);
+              }
+            }
+          };
+
+          const root = fs.realpathSync(process.cwd());
+          const hits = [];
+          for (const file of files) {
+            if (path.isAbsolute(file)) {
+              hits.push(`path:${file} absolute tarball path forbidden`);
+              continue;
+            }
+            if (file.split(/[\\/]/).includes("..")) {
+              hits.push(`path:${file} parent traversal segment forbidden`);
+              continue;
+            }
+            const resolved = path.resolve(root, file);
+            if (!resolved.startsWith(root + path.sep)) {
+              hits.push(`path:${file} escapes repository root`);
+              continue;
+            }
+            scanText(file, `path:${file}`, hits);
+            const st = fs.lstatSync(resolved);
+            if (st.isSymbolicLink() || !st.isFile()) {
+              hits.push(`${file} must be a regular non-symlink file`);
+              continue;
+            }
+            const real = fs.realpathSync(resolved);
+            if (!real.startsWith(root + path.sep)) {
+              hits.push(`${file} resolves outside repository root`);
+              continue;
+            }
+            const buf = fs.readFileSync(real);
+            const views = [buf.toString("utf8")];
+            for (const offset of [0, 1]) {
+              const avail = buf.length - offset;
+              if (avail < 2) continue;
+              const slice = buf.subarray(offset, offset + avail - (avail % 2));
+              views.push(slice.toString("utf16le"));
+              const be = Buffer.from(slice);
+              be.swap16();
+              views.push(be.toString("utf16le"));
+            }
+            const fileHits = [];
+            for (const view of views) {
+              scanText(view, file, fileHits);
+            }
+            for (const hit of new Set(fileHits)) {
+              hits.push(hit);
+            }
+          }
+
+          if (hits.length > 0) {
+            console.error(hits.join("\n"));
+            throw new Error(`Tarball air-gap/secret scan failed with ${hits.length} hit(s)`);
+          }
+
+          console.log(`tarball size: ${size} bytes`);
+          console.log(`tarball files: ${files.length}`);
+          console.log("tarball air-gap/secret hits: 0");
+          NODE
+
+      - name: Require a clean workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Publish with npm OIDC and provenance
+        shell: bash
+        env:
+          DIST_TAG: ${{ steps.identity.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          tag_no_build="${GITHUB_REF_NAME%%+*}"
+          if [[ "$tag_no_build" == *-* && "$DIST_TAG" != "next" ]]; then
+            echo "Prerelease tag ${GITHUB_REF_NAME} must publish with dist-tag next, got ${DIST_TAG}"
+            exit 1
+          fi
+          if [[ "$DIST_TAG" != "latest" && "$DIST_TAG" != "next" ]]; then
+            echo "Unexpected dist-tag: ${DIST_TAG}"
+            exit 1
+          fi
+          npm publish --provenance --access public --tag "$DIST_TAG"
+
+      - name: Wait for npm malware-scan hold
+        shell: bash
+        env:
+          REGISTRY_VERSION: ${{ steps.identity.outputs.registry_version }}
+        run: |
+          set -euo pipefail
+
+          test -n "${REGISTRY_VERSION:-}"
+          max_attempts=12
+          poll_interval_seconds=30
+          poll_dir=""
+          trap '[[ -n "${poll_dir:-}" ]] && rm -rf "$poll_dir"' EXIT
+
+          for attempt in $(seq 1 "$max_attempts"); do
+            published_version="$(npm view "prompt-cache-audit@${REGISTRY_VERSION}" version --registry=https://registry.npmjs.org/ 2>/dev/null || true)"
+            if [[ "$published_version" == "$REGISTRY_VERSION" ]]; then
+              poll_dir="$(mktemp -d "$RUNNER_TEMP/prompt-cache-audit-poll.XXXXXX")"
+              if (
+                cd "$poll_dir" \
+                  && npm init --yes >/dev/null \
+                  && npm install \
+                    --ignore-scripts \
+                    --no-audit \
+                    --no-fund \
+                    --package-lock=true \
+                    --registry=https://registry.npmjs.org/ \
+                    "prompt-cache-audit@${REGISTRY_VERSION}" \
+                  && npm audit signatures --registry=https://registry.npmjs.org/
+              ); then
+                rm -rf "$poll_dir"
+                poll_dir=""
+                echo "Confirmed prompt-cache-audit@${REGISTRY_VERSION} and provenance attestation on attempt ${attempt}/${max_attempts}."
+                exit 0
+              fi
+              rm -rf "$poll_dir"
+              poll_dir=""
+            fi
+
+            if (( attempt < max_attempts )); then
+              echo "Attempt ${attempt}/${max_attempts}: prompt-cache-audit@${REGISTRY_VERSION} not yet verified; retrying in ${poll_interval_seconds}s."
+              sleep "$poll_interval_seconds"
+            fi
+          done
+
+          echo "Timed out after ${max_attempts} attempts waiting for prompt-cache-audit@${REGISTRY_VERSION} and provenance attestation."
+          exit 1
+
+      - name: Verify published package in a fresh directory
+        shell: bash
+        env:
+          REGISTRY_VERSION: ${{ steps.identity.outputs.registry_version }}
+        run: |
+          set -euo pipefail
+
+          test -n "${REGISTRY_VERSION:-}"
+          verify_dir="$(mktemp -d "$RUNNER_TEMP/prompt-cache-audit-verify.XXXXXX")"
+          trap 'rm -rf "$verify_dir"' EXIT
+
+          cd "$verify_dir"
+          npm init --yes >/dev/null
+          npm install \
+            --ignore-scripts \
+            --no-audit \
+            --no-fund \
+            --package-lock=true \
+            --registry=https://registry.npmjs.org/ \
+            "prompt-cache-audit@${REGISTRY_VERSION}"
+
+          npm audit signatures --registry=https://registry.npmjs.org/

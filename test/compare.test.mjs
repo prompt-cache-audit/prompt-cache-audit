@@ -324,8 +324,8 @@ test('compare: renders Markdown and 16:9 dark/light SVG cards with Skimming red 
       ttftTurn2Ms: 190,
     }),
     makeProbeReport({
-      label: 'Sats4Tokens EU',
-      endpoint: 'https://sats4tokens.com/v1/messages',
+      label: 'Gateway Alpha',
+      endpoint: 'https://gateway-a.example/v1/messages',
       verdict: 'pass',
       cachePassThroughRatio: 0.985,
       effectiveDiscountRatio: 0.935,

@@ -76,26 +76,15 @@ export const CARD_THEMES = {
   },
 };
 
-const XML_ENTITIES = Object.freeze({
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&apos;',
-});
-
-// eslint-disable-next-line no-control-regex
-const XML_UNSAFE_TEST_RE = /[&<>"'\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uD800-\uDFFF\uFFFE\uFFFF]/;
-// Single-pass XML 1.0 sanitizer: preserves valid UTF-16 surrogate pairs, escapes XML entities, strips illegal control/nonchars/lone surrogates.
-// eslint-disable-next-line no-control-regex
-const XML_SINGLE_PASS_RE = /([\uD800-\uDBFF][\uDC00-\uDFFF])|([&<>"'])|[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uD800-\uDFFF\uFFFE\uFFFF]/g;
-
 // eslint-disable-next-line no-control-regex
 const SINGLE_LINE_CTRL_RE = /[\u0000-\u001F\u007F\u0085\u2028\u2029]+/g;
 const SINGLE_LINE_BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFFFE\uFFFF]/g;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 // eslint-disable-next-line no-control-regex
 const SINGLE_LINE_DIRTY_RE = /[\u0000-\u001F\u007F\u0085\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069\uD800-\uDFFF\uFFFE\uFFFF]|[^\S ]| {2,}|^ | $/;
+const HTTP_PROTO_TEST_RE = /https?:\/\//i;
+const HTTP_PROTO_GLOBAL_RE = /https?:\/\//gi;
+const STRIP_HTTP_DIRTY_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uD800-\uDFFF\uFFFE\uFFFF]|https?:\/\//i;
 
 function safeStr(value) {
   if (typeof value === 'string') return value;
@@ -108,20 +97,72 @@ function safeStr(value) {
   }
 }
 
-/**
- * Strip illegal XML 1.0 control characters, noncharacters, and lone UTF-16 surrogates,
- * and escape &, <, >, ", '.
- */
 export function escapeXml(value) {
   const str = safeStr(value);
-  if (!XML_UNSAFE_TEST_RE.test(str)) {
+  const len = str.length;
+  let i = 0;
+  for (; i < len; i++) {
+    const c = str.charCodeAt(i);
+    if (c === 38 || c === 60 || c === 62 || c === 34 || c === 39 || c < 0x20 || c === 0x7f || c >= 0xd800) {
+      break;
+    }
+  }
+  if (i === len) return str;
+  let out = str.slice(0, i);
+  let last = i;
+  for (; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x20 && code < 0x7f) {
+      let esc;
+      if (code === 38) esc = '&amp;';
+      else if (code === 60) esc = '&lt;';
+      else if (code === 62) esc = '&gt;';
+      else if (code === 34) esc = '&quot;';
+      else if (code === 39) esc = '&apos;';
+      else continue;
+      if (i > last) out += str.slice(last, i);
+      out += esc;
+      last = i + 1;
+      continue;
+    }
+    if (code === 9 || code === 10 || code === 13) continue;
+    if (code < 0x20 || code === 0x7f || code === 0xfffe || code === 0xffff) {
+      if (i > last) out += str.slice(last, i);
+      last = i + 1;
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
+      if (i > last) out += str.slice(last, i);
+      last = i + 1;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      if (i > last) out += str.slice(last, i);
+      last = i + 1;
+    }
+  }
+  return last < len ? out + str.slice(last) : out;
+}
+
+export function stripHttpProtocols(value) {
+  const str = safeStr(value);
+  if (!STRIP_HTTP_DIRTY_RE.test(str)) {
     return str;
   }
-  return str.replace(XML_SINGLE_PASS_RE, (_match, pair, entity) => {
-    if (pair) return pair;
-    if (entity) return XML_ENTITIES[entity];
-    return '';
-  });
+  let out = str
+    .replace(SINGLE_LINE_BIDI_RE, '')
+    .replace(LONE_SURROGATE_RE, '');
+  while (HTTP_PROTO_TEST_RE.test(out)) {
+    out = out.replace(HTTP_PROTO_GLOBAL_RE, '');
+  }
+  return out;
 }
 
 export function cleanSingleLine(value, maxChars, secrets = []) {
@@ -240,8 +281,6 @@ export function extractHostOnly(rawEndpoint, secrets = []) {
 }
 
 function resolveVerificationModel(report, options, secrets) {
-  // Never trust an unverified report.receiptVerification field from raw JSON input;
-  // callers must explicitly pass a verified result or (receipt + trusted publicKey).
   let result = options.receiptVerification ?? null;
 
   if (!result && options.receipt !== undefined && options.receipt !== null) {
@@ -288,9 +327,6 @@ function resolveVerificationModel(report, options, secrets) {
   };
 }
 
-/**
- * Normalize an analyze or probe report into a safe, finite, XML-ready card view model.
- */
 export function extractShareCardModel(report, options = {}) {
   if (!report || typeof report !== 'object' || Array.isArray(report)) {
     throw new Error('Share card renderer requires a valid cacheaudit report object');
@@ -435,7 +471,6 @@ export function extractShareCardModel(report, options = {}) {
     };
   }
 
-  // Probe mode
   const m = report.metrics || {};
   const turn1Usage = report.turns?.turn1?.usage || {};
   const turn2Usage = report.turns?.turn2?.usage || {};
@@ -455,7 +490,6 @@ export function extractShareCardModel(report, options = {}) {
     finiteOr(m.effectiveInputMultiplier, 1 - effectiveDiscountRatio)
   );
 
-  // Estimate Turn 2 USD input savings from pricing & effective discount ratio
   let estimatedSavingsUsd = finiteOr(m.estimatedSavingsUsd, NaN);
   if (!Number.isFinite(estimatedSavingsUsd)) {
     const inputPerMTok = Math.max(0, finiteOr(report.pricing?.inputPerMTok, 0));
@@ -566,31 +600,24 @@ function metricFontSize(text) {
 
 function renderVerificationIcon(state, x, y, color) {
   if (state === 'verified') {
-    // Pure vector cryptographic shield + checkmark
     return [
       `<path d="M ${x + 6} ${y} L ${x + 12} ${y + 2.4} L ${x + 12} ${y + 7.2} C ${x + 12} ${y + 10.6} ${x + 9.4} ${y + 13} ${x + 6} ${y + 14.2} C ${x + 2.6} ${y + 13} ${x} ${y + 10.6} ${x} ${y + 7.2} L ${x} ${y + 2.4} Z" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>`,
       `<path d="M ${x + 3.4} ${y + 7.1} L ${x + 5.3} ${y + 9.1} L ${x + 8.9} ${y + 5.1}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>`,
     ].join('');
   }
   if (state === 'invalid') {
-    // Pure vector alert triangle + exclamation
     return [
       `<path d="M ${x + 6} ${y + 0.8} L ${x + 12} ${y + 12.2} L ${x} ${y + 12.2} Z" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>`,
       `<line x1="${x + 6}" y1="${y + 4.8}" x2="${x + 6}" y2="${y + 8.2}" stroke="${color}" stroke-width="1.5" stroke-linecap="round"/>`,
       `<circle cx="${x + 6}" cy="${y + 10.2}" r="0.85" fill="${color}"/>`,
     ].join('');
   }
-  // Neutral audit dot-ring
   return [
     `<circle cx="${x + 6}" cy="${y + 7}" r="4.5" fill="none" stroke="${color}" stroke-width="1.4"/>`,
     `<circle cx="${x + 6}" cy="${y + 7}" r="1.7" fill="${color}"/>`,
   ].join('');
 }
 
-/**
- * Render a standalone, XML-escaped, zero-external-resource cyber-audit SVG savings card.
- * Supports light and dark themes, analyze and probe reports, and optional Ed25519 Verified badges.
- */
 export function renderShareCard(report, options = {}) {
   const themeName = normalizeCardTheme(options.theme);
   const palette = CARD_THEMES[themeName];
@@ -605,17 +632,14 @@ export function renderShareCard(report, options = {}) {
   const statusPalette = palette.tones[model.statusTone] || palette.tones.neutral;
   const verifyPalette = palette.tones[model.verification.tone] || palette.tones.neutral;
 
-  // Compute progress bar widths cleanly with finite guards
   const barWidth = 208;
   const hitFillW = Number((clamp01(model.cacheHitRate) * barWidth).toFixed(2));
   const discountFillW = Number((clamp01(model.savingsDiscountRatio) * barWidth).toFixed(2));
 
-  // Multiplier marker: map 0.0x..1.2x onto [0..barWidth], where lower multiplier (left) is cheaper/better
   const multPosRatio = Math.max(0, Math.min(1, model.effectiveInputMultiplier / 1.2));
   const multMarkerX = Number((580 + multPosRatio * barWidth).toFixed(2));
   const multBarW = Number(Math.max(4, multPosRatio * barWidth).toFixed(2));
 
-  // Stacked token bar widths across 736px
   const stackX = 52;
   const stackY = 280;
   const stackW = 736;
@@ -700,7 +724,6 @@ export function renderShareCard(report, options = {}) {
   const savingsFontSize = metricFontSize(model.savingsDisplay);
   const multFontSize = metricFontSize(model.multiplierDisplay);
 
-  // Right-aligned snug badge geometry so pills look balanced for short & long labels alike
   const statusPillW = Math.max(88, Math.min(124, Math.round(36 + model.statusLabel.length * 7.6)));
   const statusPillX = 808 - statusPillW;
   const verifyPillW =

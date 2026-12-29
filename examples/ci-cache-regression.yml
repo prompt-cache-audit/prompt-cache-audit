@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      CACHE_AUDIT_VERSION: '0.2.0'
+      CACHE_AUDIT_VERSION: '0.3.0'
       AUDIT_PROVIDER: ${{ inputs.provider || vars.CACHE_AUDIT_PROVIDER || 'anthropic' }}
       AUDIT_BASE_URL: ${{ vars.CACHE_AUDIT_BASE_URL || 'https://api.anthropic.com' }}
       AUDIT_MODEL: ${{ inputs.model || vars.CACHE_AUDIT_MODEL || 'claude-sonnet-5-5' }}

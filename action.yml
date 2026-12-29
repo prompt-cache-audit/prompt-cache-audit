@@ -1,0 +1,267 @@
+name: 'cacheaudit Gateway Trust Gate'
+description: 'Compare LLM gateway prompt-cache audit reports, enforce min-grade and tamper gates, and emit HTML leaderboard + SVG trust badge artifacts.'
+author: 'prompt-cache-audit'
+
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  compare-files:
+    description: 'Space-separated list of --probe --json report file paths (supports globs expanded by bash).'
+    required: true
+  min-grade:
+    description: 'Minimum acceptable worst Trust Grade (A+, A, B, C, D, or F). Fails with exit 1 if breached.'
+    required: false
+    default: 'B'
+  fail-on-tamper:
+    description: 'Fail with exit 2 if prefix tampering, cache swallowing, silent downgrade, stream truncation, or invalid receipt is detected.'
+    required: false
+    default: 'true'
+  theme:
+    description: 'Initial theme for the HTML leaderboard (dark or light).'
+    required: false
+    default: 'dark'
+  title:
+    description: 'Optional custom title for the HTML leaderboard.'
+    required: false
+    default: 'cacheaudit · Multi-Gateway Trust Leaderboard'
+  pubkey:
+    description: 'Optional path to a trusted Ed25519 public key / JWKS file for offline receipt verification.'
+    required: false
+    default: ''
+  output-dir:
+    description: 'Directory where leaderboard.html, trust-badge.svg, and compare-report.json are written.'
+    required: false
+    default: 'cacheaudit-report'
+  node-version:
+    description: 'Node.js version to setup (>=22).'
+    required: false
+    default: '22'
+  upload-artifact:
+    description: 'Whether to upload the generated report directory as a workflow artifact.'
+    required: false
+    default: 'true'
+  artifact-name:
+    description: 'Name of the uploaded GitHub Actions artifact.'
+    required: false
+    default: 'cacheaudit-report'
+
+outputs:
+  html-path:
+    description: 'Path to the generated self-contained HTML leaderboard.'
+    value: ${{ steps.audit.outputs.html_path }}
+  badge-path:
+    description: 'Path to the generated deterministic SVG trust badge.'
+    value: ${{ steps.audit.outputs.badge_path }}
+  json-path:
+    description: 'Path to the generated compare JSON report.'
+    value: ${{ steps.audit.outputs.json_path }}
+  worst-grade:
+    description: 'Worst Trust Grade observed across the compared gateways.'
+    value: ${{ steps.audit.outputs.worst_grade }}
+  tamper-detected:
+    description: 'true if any gateway triggered a tampering or integrity fault flag.'
+    value: ${{ steps.audit.outputs.tamper_detected }}
+  exit-code:
+    description: 'Raw cacheaudit gate exit code (0=pass, 1=min-grade breach, 2=tamper detected).'
+    value: ${{ steps.audit.outputs.exit_code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run cacheaudit leaderboard, badge & trust gates
+      id: audit
+      shell: bash
+      env:
+        CA_COMPARE_FILES: ${{ inputs.compare-files }}
+        CA_MIN_GRADE: ${{ inputs.min-grade }}
+        CA_FAIL_ON_TAMPER: ${{ inputs.fail-on-tamper }}
+        CA_THEME: ${{ inputs.theme }}
+        CA_TITLE: ${{ inputs.title }}
+        CA_PUBKEY: ${{ inputs.pubkey }}
+        CA_OUT_DIR: ${{ inputs.output-dir }}
+        CA_BIN: ${{ github.action_path }}/bin/cacheaudit.mjs
+      run: |
+        set -euo pipefail
+
+        if [ -z "$CA_OUT_DIR" ]; then
+          echo "Invalid output-dir: must not be empty" >&2
+          exit 1
+        fi
+        case "$CA_OUT_DIR" in
+          *$'\n'*|*$'\r'*) echo "Invalid output-dir: must not contain newlines" >&2; exit 1 ;;
+          -*|/*) echo "Invalid output-dir: must be a relative path within the workspace" >&2; exit 1 ;;
+        esac
+        if [[ "$CA_OUT_DIR" == ".." || "$CA_OUT_DIR" == ../* || "$CA_OUT_DIR" == */../* || "$CA_OUT_DIR" == */.. ]]; then
+          echo "Invalid output-dir: path traversal '..' is not allowed" >&2
+          exit 1
+        fi
+
+        CA_OUT_DIR="$CA_OUT_DIR" node --input-type=module -e '
+          import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+          import { join, sep } from "node:path";
+          const raw = process.env.CA_OUT_DIR || "";
+          const cleaned = raw.replace(/\/+$/, "");
+          if (!cleaned || /[\u0000-\u001F\u007F]/.test(raw)) {
+            console.error("Invalid output-dir: must be a clean relative directory path");
+            process.exit(1);
+          }
+          const cwdReal = realpathSync(process.cwd());
+          const parts = cleaned.split("/").filter((p) => p && p !== ".");
+          if (parts.some((p) => p === "..")) {
+            console.error("Invalid output-dir: path traversal is not allowed");
+            process.exit(1);
+          }
+          let cur = cwdReal;
+          for (const part of parts) {
+            cur = join(cur, part);
+            try {
+              const st = lstatSync(cur);
+              if (st.isSymbolicLink()) {
+                console.error("Invalid output-dir: symlink path segment is not allowed");
+                process.exit(1);
+              }
+              if (!st.isDirectory()) {
+                console.error("Invalid output-dir: path segment is not a directory");
+                process.exit(1);
+              }
+            } catch (err) {
+              if (err?.code !== "ENOENT") throw err;
+            }
+          }
+          mkdirSync(cur, { recursive: true });
+          const outReal = realpathSync(cur);
+          if (outReal !== cwdReal && !outReal.startsWith(cwdReal + sep)) {
+            console.error("Invalid output-dir: resolved path escapes workspace");
+            process.exit(1);
+          }
+          for (const name of ["compare-report.json", "leaderboard.html", "trust-badge.svg"]) {
+            try {
+              const st = lstatSync(join(outReal, name));
+              if (st.isSymbolicLink() || st.isDirectory()) {
+                console.error(`Invalid output-dir: unsafe pre-existing target ${name}`);
+                process.exit(1);
+              }
+            } catch (err) {
+              if (err?.code !== "ENOENT") throw err;
+            }
+          }
+        '
+        CA_OUT_DIR="${CA_OUT_DIR%/}"
+
+        case "$CA_MIN_GRADE" in
+          A+|A|B|C|D|F) ;;
+          *) echo "Invalid min-grade: $CA_MIN_GRADE (expected A+, A, B, C, D, or F)" >&2; exit 1 ;;
+        esac
+        case "$CA_FAIL_ON_TAMPER" in
+          true|false) ;;
+          *) echo "Invalid fail-on-tamper: $CA_FAIL_ON_TAMPER (expected true or false)" >&2; exit 1 ;;
+        esac
+        case "$CA_THEME" in
+          dark|light) ;;
+          *) echo "Invalid theme: $CA_THEME (expected dark or light)" >&2; exit 1 ;;
+        esac
+
+        shopt -s nullglob
+        FILES=()
+        for pattern in $CA_COMPARE_FILES; do
+          matches=( $pattern )
+          if [ "${#matches[@]}" -gt 0 ]; then
+            FILES+=("${matches[@]}")
+          elif [ -f "$pattern" ]; then
+            FILES+=("$pattern")
+          fi
+        done
+        shopt -u nullglob
+
+        if [ "${#FILES[@]}" -eq 0 ]; then
+          echo "No gateway report JSON files matched compare-files." >&2
+          exit 1
+        fi
+
+        JSON_PATH="${CA_OUT_DIR}/compare-report.json"
+        HTML_PATH="${CA_OUT_DIR}/leaderboard.html"
+        BADGE_PATH="${CA_OUT_DIR}/trust-badge.svg"
+
+        ARGS=(--compare --html --out "$HTML_PATH" --theme "$CA_THEME" --title "$CA_TITLE" --min-grade "$CA_MIN_GRADE" --json)
+        if [ "$CA_FAIL_ON_TAMPER" = "true" ]; then
+          ARGS+=(--fail-on-tamper)
+        fi
+        if [ -n "$CA_PUBKEY" ]; then
+          ARGS+=(--pubkey "$CA_PUBKEY")
+        fi
+        for f in "${FILES[@]}"; do
+          ARGS+=(--input "$f")
+        done
+
+        set +e
+        node "$CA_BIN" "${ARGS[@]}" > "$JSON_PATH"
+        GATE_EXIT=$?
+        set -e
+
+        if [ -s "$JSON_PATH" ]; then
+          if node "$CA_BIN" badge --input "$JSON_PATH" --out "$BADGE_PATH" >/dev/null; then
+            echo "badge_path=${BADGE_PATH}" >> "$GITHUB_OUTPUT"
+          fi
+          JSON_PATH="$JSON_PATH" GITHUB_OUTPUT="$GITHUB_OUTPUT" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            const escMd = (s) => String(s ?? "")
+              .replace(/[\r\n\u0000-\u001F\u007F]+/g, " ")
+              .replace(/[&<>]/g, (c) => (c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;"))
+              .replace(/[\\|\[\]`]/g, (c) => "\\" + c)
+              .trim();
+            const report = JSON.parse(readFileSync(process.env.JSON_PATH, "utf8"));
+            const trust = report.summary?.trust || {};
+            const worst = escMd(trust.worstGrade || "N/A");
+            const tamperCount = Number(trust.tamperCount || 0);
+            appendFileSync(process.env.GITHUB_OUTPUT, `worst_grade=${String(trust.worstGrade || "N/A").replace(/[^A-Za-z0-9+/]/g, "")}\n`);
+            appendFileSync(process.env.GITHUB_OUTPUT, `tamper_detected=${tamperCount > 0}\n`);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              const rows = (report.entries || []).map((e) => {
+                const t = e.trust || {};
+                const hit = `${((t.effectiveCacheHitRate || 0) * 100).toFixed(1)}%`;
+                const flags = [
+                  t.prefixTampering?.flagged ? "prefix-tamper" : "",
+                  t.cacheSwallowing?.flagged ? "cache-swallow" : "",
+                  t.silentDowngrade?.flagged ? "model-downgrade" : "",
+                  t.streamingTruncation?.flagged ? "stream-truncated" : "",
+                  e.receiptVerification?.status === "invalid" ? "invalid-receipt" : "",
+                  t.latency?.throttled ? "latency-throttled" : "",
+                ].filter(Boolean).join(", ") || "clean";
+                return `| ${escMd(e.label)} | **${escMd(t.grade || "?")}** (${Number(t.score ?? 0)}) | ${hit} | ${escMd(flags)} |`;
+              });
+              const md = [
+                "## cacheaudit Gateway Trust Gate",
+                "",
+                `- **Worst Grade:** \`${worst}\` (min-grade: \`${escMd(process.env.CA_MIN_GRADE)}\`)`,
+                `- **Tamper Flags:** ${tamperCount}`,
+                "",
+                "| Gateway | Grade | Cache Hit | Risk Signals |",
+                "| --- | --- | ---: | --- |",
+                ...rows,
+                "",
+              ].join("\n");
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+            }
+          '
+        fi
+
+        echo "html_path=${HTML_PATH}" >> "$GITHUB_OUTPUT"
+        echo "json_path=${JSON_PATH}" >> "$GITHUB_OUTPUT"
+        echo "exit_code=${GATE_EXIT}" >> "$GITHUB_OUTPUT"
+        exit "$GATE_EXIT"
+
+    - name: Upload cacheaudit artifacts
+      if: always() && inputs.upload-artifact == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        if-no-files-found: ignore
+        retention-days: 14
+        path: ${{ inputs.output-dir }}

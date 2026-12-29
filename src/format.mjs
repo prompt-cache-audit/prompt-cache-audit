@@ -1,3 +1,5 @@
+import { sanitizeText, sanitizeUrl } from './redact.mjs';
+
 function useAnsi(color) {
   if (typeof color === 'boolean') return color;
   if (process.env.NO_COLOR !== undefined) return false;
@@ -41,7 +43,7 @@ function renderBar(ratio, width = 20) {
   return `[${'#'.repeat(filled)}${'-'.repeat(width - filled)}]`;
 }
 
-export function formatProbeReport(report, { color } = {}) {
+export function formatProbeReport(report, { color, secrets = [] } = {}) {
   const ansi = useAnsi(color);
   const verdictUpper = report.verdict.toUpperCase();
   const verdictCode =
@@ -50,11 +52,11 @@ export function formatProbeReport(report, { color } = {}) {
   const lines = [];
   lines.push(paint('cacheaudit --probe', '1', ansi));
   lines.push(`Verdict          : ${paint(verdictUpper, verdictCode, ansi)}`);
-  lines.push(`Summary          : ${report.verdictSummary}`);
-  lines.push(`Provider / Model : ${report.provider} / ${report.resolvedModel}`);
-  lines.push(`Endpoint         : ${report.endpoint}`);
+  lines.push(`Summary          : ${sanitizeText(String(report.verdictSummary ?? ''), secrets)}`);
+  lines.push(`Provider / Model : ${sanitizeText(String(report.provider ?? ''), secrets)} / ${sanitizeText(String(report.resolvedModel ?? ''), secrets)}`);
+  lines.push(`Endpoint         : ${sanitizeUrl(report.endpoint, secrets)}`);
   if (report.keyFingerprint) {
-    lines.push(`Key Fingerprint  : ${report.keyFingerprint}`);
+    lines.push(`Key Fingerprint  : ${sanitizeText(String(report.keyFingerprint), secrets)}`);
   }
   lines.push('');
   lines.push(paint('Metrics', '1', ansi));
@@ -89,14 +91,18 @@ export function formatProbeReport(report, { color } = {}) {
     const u = t.usage;
     const writeTotal = u.cacheWrite5mTokens + u.cacheWrite1hTokens;
     lines.push(
-      `  ${label.toUpperCase()} : total_in=${fmtInt(u.totalInputTokens)} | cache_read=${fmtInt(u.cacheReadTokens)} | cache_write=${fmtInt(writeTotal)} | uncached=${fmtInt(u.uncachedInputTokens)} | out=${fmtInt(u.outputTokens)} | ttft=${fmtMs(t.ttftMs)}`
+      `  ${label.toUpperCase()} : total_in=${fmtInt(u.totalInputTokens)} | uncached_input=${fmtInt(u.uncachedInputTokens)} | cache_read=${fmtInt(u.cacheReadTokens)} | cache_write=${fmtInt(writeTotal)} | output=${fmtInt(u.outputTokens)} | ttft=${fmtMs(t.ttftMs)}`
     );
   }
 
+  if (report.warnings?.length) {
+    lines.push(`Warnings         : ${report.warnings.map((w) => sanitizeText(String(w ?? ''), secrets)).join(', ')}`);
+  }
   if (report.reasons?.length) {
     lines.push('');
-    lines.push(`Signals          : ${report.reasons.join(', ')}`);
+    lines.push(`Signals          : ${report.reasons.map((r) => sanitizeText(String(r ?? ''), secrets)).join(', ')}`);
   }
+  lines.push('API list price, not an invoice.');
 
   return `${lines.join('\n')}\n`;
 }
@@ -139,8 +145,9 @@ export function formatAnalyzeReport(report, { color } = {}) {
   lines.push(
     `  Warm-Turn Hit Rate  : ${fmtPct(s.warmCacheHitRate)} ${renderBar(s.warmCacheHitRate)}`
   );
+  const w1 = s.tokens.cacheWrite1h;
   lines.push(
-    `  Input Tokens        : total=${fmtInt(s.tokens.totalInput)} | cache_read=${fmtInt(s.tokens.cacheRead)} | cache_write=${fmtInt(s.tokens.cacheWrite5m + s.tokens.cacheWrite1h)} | uncached=${fmtInt(s.tokens.uncachedInput)}`
+    `  Tokens              : uncached_input=${fmtInt(s.tokens.uncachedInput)} | cache_read=${fmtInt(s.tokens.cacheRead)} | cache_write=${fmtInt(s.tokens.cacheWrite5m + w1)}${w1 > 0 ? ` (1h=${fmtInt(w1)})` : ''} | output=${fmtInt(s.tokens.output)} (total_input=${fmtInt(s.tokens.totalInput)})`
   );
 
   lines.push('');
@@ -153,6 +160,14 @@ export function formatAnalyzeReport(report, { color } = {}) {
   lines.push(
     `  Cache-Miss Bleed    : ${paint(fmtUsd(s.cacheMissBleedUsd), s.cacheMissBleedUsd > 0 ? '33;1' : '32;1', ansi)} (${fmtInt(s.cacheMissBleedTokens)} missed warm tokens across ${fmtInt(s.bleedEvents)} bleed events)`
   );
+
+  if (s.cliffs?.length) {
+    lines.push('');
+    lines.push(paint('Context Cliffs', '1', ansi));
+    for (const c of s.cliffs) {
+      lines.push(`  ${c.code} turns=${fmtInt(c.turns)} | +${fmtUsd(c.extraCostUsd)} | ${c.message}`);
+    }
+  }
 
   lines.push('');
   lines.push(paint('By Source', '1', ansi));
@@ -179,12 +194,17 @@ export function formatAnalyzeReport(report, { color } = {}) {
     }
   }
 
-  if (s.malformedLines > 0 || s.unreadableFiles > 0) {
+  if (s.warnings?.length) {
+    lines.push(`Warnings         : ${s.warnings.join(', ')}`);
+  }
+  if (s.malformedLines > 0 || s.unreadableFiles > 0 || s.corruptUsageCount > 0) {
     lines.push('');
+    const corruptPart = s.corruptUsageCount > 0 ? `, ${fmtInt(s.corruptUsageCount)} corrupt usage records` : '';
     lines.push(
-      `Notes            : skipped ${fmtInt(s.malformedLines)} malformed JSONL lines, ${fmtInt(s.unreadableFiles)} unreadable files`
+      `Notes            : skipped ${fmtInt(s.malformedLines)} malformed JSONL lines, ${fmtInt(s.unreadableFiles)} unreadable files${corruptPart}`
     );
   }
+  lines.push('API list price, not an invoice. Read-only local logs.');
 
   return `${lines.join('\n')}\n`;
 }
@@ -228,6 +248,7 @@ Usage:
   cacheaudit --analyze [options]       Analyze ~/.claude/projects/**/*.jsonl & ~/.codex/ logs
   cacheaudit --compare [files...]      Compare multiple --probe --json gateway reports
   cacheaudit --share-card --out <svg>  Render a cyber-audit SVG savings card (dark/light)
+  cacheaudit badge [options]           Render a deterministic shields-style SVG trust badge
   cacheaudit --verify-receipt [opts]   Verify a gateway Ed25519 signed receipt offline
 
 Probe Options:
@@ -238,6 +259,7 @@ Probe Options:
   --prefix-tokens <n>                  Fixed prefix size in approximate tokens (default: 2200)
   --timeout <ms>                       Per-turn timeout in ms (default: 15000)
   --settle-ms <ms>                     Delay between Turn 1 and Turn 2 in ms (default: 300)
+  --stream                             Enable SSE streaming (default)
   --no-stream                          Disable SSE streaming (measure non-streaming JSON)
   --strict                             Exit 2 on skimming or invalid receipt, exit 1 on warn
 
@@ -251,9 +273,17 @@ Analyze Options:
 
 Share Card & Compare Options:
   --compare                            Compare multiple --probe --json gateway results
+  --html                               Render self-contained interactive HTML leaderboard
+  --min-grade <A+|A|B|C|D|F>           Fail compare (exit 1) if worst grade is below threshold
+  --fail-on-tamper                     Fail compare (exit 2) if tampering/fault is detected
   --aggregate                          Group repeated runs by gateway/model before ranking
   --share-card                         Render an XML-escaped, zero-external-asset SVG card
-  -o, --out <file.svg>                 Write rendered SVG card to file (stdout if omitted)
+  --badge                              Render a deterministic shields-style SVG trust badge
+  --grade <A+|A|B|C|D|F>               Explicit trust grade for standalone badge rendering
+  --score <0-100>                      Optional numeric trust score for standalone badge
+  --message <text>                     Optional custom right-segment badge text
+  --style <flat|flat-square>           Badge style (default: flat)
+  -o, --out <file>                     Write rendered SVG/HTML output to file (stdout if omitted)
   --theme <dark|light>                 Card color theme (default: dark)
   --title <text>                       Optional custom card or leaderboard title
   --label <text>                       Optional custom subtitle/environment label
@@ -267,5 +297,11 @@ Common Options:
   --json                               Emit machine-readable JSON output
   -h, --help                           Show this help message
   -v, --version                        Show version
+
+Network Boundary:
+  Offline-first; ZERO unsolicited telemetry -- --probe sends requests ONLY to
+  the user-specified --base-url endpoint (or official provider URL). All other
+  modes (--analyze, --compare, --html, --share-card, --badge, --verify-receipt)
+  make zero outbound network calls.
 `;
 }

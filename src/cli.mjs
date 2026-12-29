@@ -1,8 +1,22 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
+import { basename, dirname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { analyzeLogs } from './analyze.mjs';
+import { renderTrustBadge } from './badge.mjs';
 import {
   compareProbes,
   formatCompareMarkdown,
@@ -15,6 +29,7 @@ import {
   formatProbeReport,
   formatReceiptVerificationReport,
 } from './format.mjs';
+import { renderLeaderboardHtml } from './leaderboard-html.mjs';
 import { resolveProvider, runProbe } from './probe.mjs';
 import {
   loadPublicKeyFromFileOrString,
@@ -22,8 +37,9 @@ import {
   parseEd25519PublicKey,
   verifyReceipt,
 } from './receipt.mjs';
-import { sanitizeText } from './redact.mjs';
+import { parseSafeJson, sanitizeText } from './redact.mjs';
 import { normalizeCardTheme, renderShareCard } from './share-card.mjs';
+import { evaluateCompareGates, normalizeGrade, summarizeTrust } from './trust.mjs';
 
 const PKG_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
 const PKG_VERSION = JSON.parse(readFileSync(PKG_PATH, 'utf8')).version;
@@ -40,11 +56,24 @@ function loadCustomPricing(filePath) {
     throw new Error(`Custom pricing file exceeds maximum allowed size (${MAX_CUSTOM_PRICING_BYTES} bytes)`);
   }
   const raw = readFileSync(filePath, 'utf8');
-  const parsed = JSON.parse(raw);
+  const parsed = parseSafeJson(raw);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Custom pricing file must contain a JSON object keyed by model name');
   }
   return parsed;
+}
+
+function makeSavedInvalidReceipt(rv) {
+  return {
+    status: 'invalid',
+    verified: false,
+    keyId: null,
+    publicKeyFingerprint: null,
+    receiptId: null,
+    issuer: null,
+    reason: typeof rv.reason === 'string' && rv.reason.trim() ? rv.reason.trim().slice(0, 64) : 'invalid_receipt',
+    summary: 'Saved report recorded a failed Ed25519 receipt verification.',
+  };
 }
 
 const MAX_SAVED_REPORT_BYTES = 32 * 1024 * 1024;
@@ -62,7 +91,7 @@ function loadSavedReport(filePath) {
     throw new Error(`Input report file exceeds maximum allowed size (${MAX_SAVED_REPORT_BYTES} bytes)`);
   }
   const raw = readFileSync(trimmed, 'utf8');
-  const parsed = JSON.parse(raw);
+  const parsed = parseSafeJson(raw);
   if (
     !parsed ||
     typeof parsed !== 'object' ||
@@ -73,8 +102,17 @@ function loadSavedReport(filePath) {
       'Input report file must contain a valid cacheaudit --json report (mode "analyze", "probe", or "compare")'
     );
   }
-  // Strip any self-asserted verification status from untrusted JSON report files.
-  const { receiptVerification: _ignored, ...sanitized } = parsed;
+  const hasTopRv = Object.hasOwn(parsed, 'receiptVerification');
+  const { receiptVerification: topRv, trust: _ignoredTrust, ...sanitized } = parsed;
+  if (
+    sanitized.mode === 'probe' &&
+    hasTopRv &&
+    topRv &&
+    typeof topRv === 'object' &&
+    String(topRv.status || '').toLowerCase() === 'invalid'
+  ) {
+    sanitized.receiptVerification = makeSavedInvalidReceipt(topRv);
+  }
   if (sanitized.mode === 'compare' && Array.isArray(sanitized.entries)) {
     let passCount = 0;
     let warnCount = 0;
@@ -83,27 +121,35 @@ function loadSavedReport(filePath) {
     sanitized.entries = sanitized.entries
       .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
       .map((entry) => {
-        const { receiptVerification: prevRv, ...cleanEntry } = entry;
+        const hasPrevRv = Object.hasOwn(entry, 'receiptVerification');
+        const { receiptVerification: prevRv, trust: _prevTrust, ...cleanEntry } = entry;
         const v = typeof cleanEntry.verdict === 'string' ? cleanEntry.verdict.toLowerCase() : '';
         if (v === 'pass') passCount += 1;
         else if (v === 'warn') warnCount += 1;
         else if (v === 'skimming') skimmingCount += 1;
         else warnCount += 1;
-        if (prevRv && typeof prevRv === 'object' && prevRv.status === 'invalid') {
+        const isInvalidRv =
+          hasPrevRv &&
+          prevRv &&
+          typeof prevRv === 'object' &&
+          String(prevRv.status || '').toLowerCase() === 'invalid';
+        if (isInvalidRv) {
           invalidReceiptCount += 1;
         }
         return {
           ...cleanEntry,
-          receiptVerification: {
-            status: 'none',
-            verified: false,
-            keyId: null,
-            publicKeyFingerprint: null,
-            receiptId: null,
-            issuer: null,
-            reason: null,
-            summary: 'Offline verification not re-run from saved compare summary.',
-          },
+          receiptVerification: isInvalidRv
+            ? makeSavedInvalidReceipt(prevRv)
+            : {
+                status: 'none',
+                verified: false,
+                keyId: null,
+                publicKeyFingerprint: null,
+                receiptId: null,
+                issuer: null,
+                reason: null,
+                summary: 'Offline verification not re-run from saved compare summary.',
+              },
         };
       });
     const baseSummary =
@@ -124,11 +170,101 @@ function loadSavedReport(filePath) {
       skimmingCount,
       verifiedCount: 0,
       invalidReceiptCount: Math.max(invalidReceiptCount, prevInvalidSummary),
+      trust: summarizeTrust(sanitized.entries),
     };
   }
   return sanitized;
 }
 
+function lstatOrNull(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+const isDarwinRootAlias = (p) => {
+  if (process.platform !== 'darwin' || (p !== '/tmp' && p !== '/var' && p !== '/etc')) return false;
+  try { return realpathSync(p) === `/private${p}`; } catch { return false; }
+};
+
+function assertNoSymlinkAncestors(absPath, secrets = [], createMissing = false) {
+  const { root } = parse(absPath);
+  const rel = dirname(absPath).slice(root.length);
+  const parts = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+  let cur = root;
+  for (const part of parts) {
+    cur = join(cur, part);
+    let st = lstatOrNull(cur);
+    if (!st) {
+      if (!createMissing) break;
+      try { mkdirSync(cur); } catch (err) { if (!err || err.code !== 'EEXIST') throw err; }
+      st = lstatSync(cur);
+    }
+    if (st.isSymbolicLink()) {
+      if (isDarwinRootAlias(cur)) continue;
+      throw new Error(`Refusing to write --out through symbolic link parent: ${sanitizeText(cur, secrets)}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Invalid value for --out: parent path is not a directory (${sanitizeText(cur, secrets)})`);
+    }
+  }
+}
+
+function validateSafeOutPath(rawOut, secrets = []) {
+  const trimmed = String(rawOut ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Invalid value for --out: expected a non-empty file path');
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+    throw new Error('Invalid value for --out: control characters are not allowed in file paths');
+  }
+  const absPath = resolve(trimmed);
+  assertNoSymlinkAncestors(absPath, secrets, false);
+  const st = lstatOrNull(absPath);
+  if (st) {
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write --out through symbolic link: ${sanitizeText(trimmed, secrets)}`);
+    }
+    if (st.isDirectory()) {
+      throw new Error(`Invalid value for --out: path points to a directory (${sanitizeText(trimmed, secrets)})`);
+    }
+  }
+  return trimmed;
+}
+
+function writeSafeOutFile(outPath, content, secrets = []) {
+  const absPath = resolve(outPath);
+  assertNoSymlinkAncestors(absPath, secrets, true);
+  const realParent = realpathSync(dirname(absPath));
+  const finalTarget = join(realParent, basename(absPath));
+  const st = lstatOrNull(finalTarget);
+  if (st && (st.isSymbolicLink() || st.isDirectory())) {
+    throw new Error(`Refusing unsafe --out target: ${sanitizeText(outPath, secrets)}`);
+  }
+  const tmpPath = join(realParent, `.cacheaudit-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = openSync(tmpPath, flags, 0o600);
+    writeSync(fd, content, 0, 'utf8');
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  try {
+    const pre = lstatOrNull(finalTarget);
+    if (pre && (pre.isSymbolicLink() || pre.isDirectory())) {
+      throw new Error(`Refusing unsafe --out target: ${sanitizeText(outPath, secrets)}`);
+    }
+    renameSync(tmpPath, finalTarget);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* ignore cleanup */ }
+    throw err;
+  }
+}
 function parseOptionalNumber(raw, flagName, { positive = false } = {}) {
   if (raw === undefined) return undefined;
   if (typeof raw === 'string' && raw.trim() === '') {
@@ -153,11 +289,6 @@ function formatReceiptInlineNote(verification) {
   return `Receipt Verify   : INVALID (${verification.reason || 'signature_mismatch'})\n`;
 }
 
-/**
- * Execute the cacheaudit CLI.
- * Supports dependency injection (stdout, stderr, env, transport, now, sleep)
- * for 100% deterministic offline testing.
- */
 export async function runCli(argv = [], deps = {}) {
   const stdout = deps.stdout || process.stdout;
   const stderr = deps.stderr || process.stderr;
@@ -202,6 +333,14 @@ export async function runCli(argv = [], deps = {}) {
         until: { type: 'string' },
         pricing: { type: 'string' },
         'share-card': { type: 'boolean', default: false },
+        html: { type: 'boolean', default: false },
+        badge: { type: 'boolean', default: false },
+        grade: { type: 'string' },
+        score: { type: 'string' },
+        message: { type: 'string' },
+        style: { type: 'string' },
+        'min-grade': { type: 'string' },
+        'fail-on-tamper': { type: 'boolean', default: false },
         out: { type: 'string', short: 'o' },
         theme: { type: 'string' },
         title: { type: 'string' },
@@ -232,11 +371,20 @@ export async function runCli(argv = [], deps = {}) {
   }
 
   const subcommand = positionals[0]?.toLowerCase();
-  const knownSubcommands = new Set(['probe', 'analyze', 'compare', 'share-card', 'verify-receipt']);
+  const knownSubcommands = new Set([
+    'probe',
+    'analyze',
+    'compare',
+    'share-card',
+    'badge',
+    'verify-receipt',
+  ]);
   const wantProbe = values.probe || subcommand === 'probe';
   const wantAnalyze = values.analyze || subcommand === 'analyze';
   const wantCompare = values.compare || subcommand === 'compare';
   const wantShareCard = values['share-card'] || subcommand === 'share-card';
+  const wantHtml = values.html;
+  const wantBadge = values.badge || subcommand === 'badge';
   const wantVerifyReceipt = values['verify-receipt'] || subcommand === 'verify-receipt';
   const comparePositionalFiles =
     wantCompare ? (subcommand === 'compare' ? positionals.slice(1) : positionals) : [];
@@ -248,7 +396,7 @@ export async function runCli(argv = [], deps = {}) {
 
   if (!wantCompare && positionals.length > 0 && !knownSubcommands.has(subcommand)) {
     stderr.write(
-      `Error: Unknown command "${sanitizeText(positionals[0], secrets)}". Use --probe, --analyze, --compare, --share-card, or --verify-receipt.\n`
+      `Error: Unknown command "${sanitizeText(positionals[0], secrets)}". Use --probe, --analyze, --compare, --share-card, --badge, or --verify-receipt.\n`
     );
     return 1;
   }
@@ -258,10 +406,47 @@ export async function runCli(argv = [], deps = {}) {
     return 1;
   }
 
-  if (wantCompare && (wantProbe || wantAnalyze || wantVerifyReceipt)) {
+  if (wantCompare && (wantProbe || wantAnalyze || wantVerifyReceipt || wantBadge)) {
     stderr.write(
-      'Error: Cannot combine --compare with --probe, --analyze, or --verify-receipt.\n'
+      'Error: Cannot combine --compare with --probe, --analyze, --badge, or --verify-receipt.\n'
     );
+    return 1;
+  }
+
+  if (wantBadge && (wantProbe || wantAnalyze || wantCompare || wantShareCard || wantVerifyReceipt || wantHtml)) {
+    stderr.write(
+      'Error: Cannot combine --badge with --probe, --analyze, --compare, --share-card, --html, or --verify-receipt.\n'
+    );
+    return 1;
+  }
+
+  if (wantHtml && !wantCompare) {
+    stderr.write('Error: --html requires --compare.\n');
+    return 1;
+  }
+
+  if (wantHtml && wantShareCard) {
+    stderr.write('Error: Cannot combine --html and --share-card in the same invocation.\n');
+    return 1;
+  }
+
+  if ((values['min-grade'] !== undefined || values['fail-on-tamper']) && !wantCompare) {
+    stderr.write('Error: --min-grade and --fail-on-tamper require --compare.\n');
+    return 1;
+  }
+
+  if (values.aggregate && !wantCompare) {
+    stderr.write('Error: --aggregate requires --compare.\n');
+    return 1;
+  }
+
+  if (values.stream && values['no-stream']) {
+    stderr.write('Error: Cannot combine --stream and --no-stream in the same invocation.\n');
+    return 1;
+  }
+
+  if ((values.stream || values['no-stream']) && !wantProbe) {
+    stderr.write('Error: --stream and --no-stream require --probe.\n');
     return 1;
   }
 
@@ -279,13 +464,13 @@ export async function runCli(argv = [], deps = {}) {
 
   const rawPubkey = values.pubkey ?? values['public-key'];
 
-  if (values.out !== undefined && !wantShareCard) {
-    stderr.write('Error: --out requires --share-card.\n');
+  if (values.out !== undefined && !wantShareCard && !wantHtml && !wantBadge) {
+    stderr.write('Error: --out requires --share-card, --html, or --badge.\n');
     return 1;
   }
 
-  if (values.input !== undefined && !wantShareCard && !wantCompare) {
-    stderr.write('Error: --input requires --share-card or --compare.\n');
+  if (values.input !== undefined && !wantShareCard && !wantCompare && !wantBadge) {
+    stderr.write('Error: --input requires --share-card, --compare, or --badge.\n');
     return 1;
   }
 
@@ -294,6 +479,8 @@ export async function runCli(argv = [], deps = {}) {
     !wantAnalyze &&
     !wantCompare &&
     !wantShareCard &&
+    !wantHtml &&
+    !wantBadge &&
     !wantVerifyReceipt &&
     positionals.length === 0
   ) {
@@ -320,16 +507,12 @@ export async function runCli(argv = [], deps = {}) {
 
   try {
     const theme = values.theme !== undefined ? normalizeCardTheme(values.theme) : 'dark';
-    const outPath =
-      values.out !== undefined
-        ? (() => {
-            const trimmed = values.out.trim();
-            if (!trimmed) {
-              throw new Error('Invalid value for --out: expected a non-empty SVG file path');
-            }
-            return trimmed;
-          })()
-        : null;
+    const outPath = values.out !== undefined ? validateSafeOutPath(values.out, secrets) : null;
+    if (values['min-grade'] !== undefined && !normalizeGrade(values['min-grade'])) {
+      throw new Error(
+        `Invalid --min-grade "${sanitizeText(values['min-grade'], secrets)}"; expected A+, A, B, C, D, or F`
+      );
+    }
 
     if (values.receipt !== undefined && values.receipt.trim() === '') {
       throw new Error('Invalid value for --receipt: expected a non-empty receipt JSON file path');
@@ -358,6 +541,44 @@ export async function runCli(argv = [], deps = {}) {
       throw new Error('--share-card with --json requires --out <file.svg>');
     }
 
+    if (wantHtml && values.json && !outPath) {
+      throw new Error('--html with --json requires --out <file.html>');
+    }
+
+    if (wantBadge) {
+      const badgeInput = values.input !== undefined ? loadSavedReport(values.input[0]) : null;
+      if (values.grade !== undefined && !normalizeGrade(values.grade)) {
+        throw new Error(`Invalid --grade "${sanitizeText(values.grade, secrets)}"; expected A+, A, B, C, D, or F`);
+      }
+      if (!badgeInput && values.grade === undefined) {
+        throw new Error('--badge requires either --input <report.json> or --grade <A+|A|B|C|D|F>');
+      }
+      const badgeScore = parseOptionalNumber(values.score, 'score');
+      const badgeStyle = values.style !== undefined ? values.style : 'flat';
+      if (!String(badgeStyle).trim()) {
+        throw new Error('Invalid badge style ""; expected "flat" or "flat-square"');
+      }
+      const badgeSvg = renderTrustBadge(badgeInput, {
+        grade: values.grade,
+        score: badgeScore,
+        label: values.label,
+        message: values.message,
+        style: badgeStyle,
+        secrets,
+      });
+      if (outPath) {
+        writeSafeOutFile(outPath, badgeSvg, secrets);
+        if (values.json) {
+          stdout.write(`${JSON.stringify({ badge: { path: outPath, style: badgeStyle } }, null, 2)}\n`);
+        } else {
+          stdout.write(`Trust Badge      : ${outPath}\n`);
+        }
+      } else {
+        stdout.write(badgeSvg);
+      }
+      return 0;
+    }
+
     if (values.receipt && !rawPubkey) {
       throw new Error('--receipt requires --pubkey <hex|pem|file> for offline Ed25519 verification');
     }
@@ -366,7 +587,6 @@ export async function runCli(argv = [], deps = {}) {
       throw new Error('--pubkey requires --receipt <file.json>');
     }
 
-    // Pre-load & validate receipt and public key BEFORE any network probe or local log scan.
     const preloadedReceipt = values.receipt ? loadReceiptFromFileOrJson(values.receipt) : null;
     const preloadedPubKey = rawPubkey ? loadPublicKeyFromFileOrString(rawPubkey) : null;
     if (preloadedPubKey !== null) {
@@ -427,7 +647,7 @@ export async function runCli(argv = [], deps = {}) {
         }),
         timeoutMs: parseOptionalNumber(values.timeout, 'timeout', { positive: true }),
         settleDelayMs: parseOptionalNumber(values['settle-ms'], 'settle-ms'),
-        stream: values['no-stream'] ? false : true,
+        stream: !values['no-stream'],
         customPricing,
         transport: deps.transport,
         now: deps.now,
@@ -475,7 +695,35 @@ export async function runCli(argv = [], deps = {}) {
 
     const enrichedReport = receiptVerification ? { ...report, receiptVerification } : report;
 
-    if (wantShareCard) {
+    let gateResult = null;
+    if (wantCompare && (values['min-grade'] !== undefined || values['fail-on-tamper'])) {
+      gateResult = evaluateCompareGates(enrichedReport, {
+        minGrade: values['min-grade'],
+        failOnTamper: Boolean(values['fail-on-tamper']),
+      });
+    }
+
+    if (wantHtml) {
+      const html = renderLeaderboardHtml(enrichedReport, {
+        theme,
+        title: values.title,
+        label: values.label,
+        secrets,
+      });
+      if (outPath) {
+        writeSafeOutFile(outPath, html, secrets);
+        if (values.json) {
+          stdout.write(
+            `${JSON.stringify({ ...enrichedReport, htmlLeaderboard: { path: outPath, theme }, ...(gateResult ? { gate: gateResult } : {}) }, null, 2)}\n`
+          );
+        } else {
+          stdout.write(formatCompareMarkdown(enrichedReport, { title: values.title, secrets }));
+          stdout.write(`\nHTML Leaderboard : ${outPath} (${theme} theme)\n`);
+        }
+      } else {
+        stdout.write(html);
+      }
+    } else if (wantShareCard) {
       const svg =
         enrichedReport.mode === 'compare'
           ? renderCompareCard(enrichedReport, {
@@ -493,11 +741,7 @@ export async function runCli(argv = [], deps = {}) {
             });
 
       if (outPath) {
-        const parentDir = dirname(outPath);
-        if (parentDir && parentDir !== '.') {
-          mkdirSync(parentDir, { recursive: true });
-        }
-        writeFileSync(outPath, svg, 'utf8');
+        writeSafeOutFile(outPath, svg, secrets);
 
         if (values.json) {
           stdout.write(
@@ -512,7 +756,7 @@ export async function runCli(argv = [], deps = {}) {
             stdout.write(formatReceiptInlineNote(receiptVerification));
           }
         } else if (wantProbe) {
-          stdout.write(formatProbeReport(enrichedReport, { color: deps.color }));
+          stdout.write(formatProbeReport(enrichedReport, { color: deps.color, secrets }));
           stdout.write(`Share Card       : ${outPath} (${theme} theme)\n`);
           if (receiptVerification) {
             stdout.write(formatReceiptInlineNote(receiptVerification));
@@ -535,7 +779,7 @@ export async function runCli(argv = [], deps = {}) {
     } else if (wantCompare) {
       stdout.write(formatCompareMarkdown(enrichedReport, { title: values.title, secrets }));
     } else if (wantProbe) {
-      stdout.write(formatProbeReport(enrichedReport, { color: deps.color }));
+      stdout.write(formatProbeReport(enrichedReport, { color: deps.color, secrets }));
       if (receiptVerification) {
         stdout.write(formatReceiptInlineNote(receiptVerification));
       }
@@ -546,16 +790,23 @@ export async function runCli(argv = [], deps = {}) {
       }
     }
 
+    let finalExit = 0;
     if (values.strict) {
-      if (receiptVerification && !receiptVerification.verified) return 2;
-      if (report.mode === 'probe' && report.verdict === 'skimming') return 2;
-      if (report.mode === 'probe' && report.verdict === 'warn') return 1;
-      if (report.mode === 'compare') {
-        if (report.summary?.skimmingCount > 0 || report.summary?.invalidReceiptCount > 0) return 2;
-        if (report.summary?.warnCount > 0 || report.summary?.totalGateways === 0) return 1;
+      if (receiptVerification && !receiptVerification.verified) finalExit = 2;
+      else if (report.mode === 'probe' && report.verdict === 'skimming') finalExit = 2;
+      else if (report.mode === 'probe' && report.verdict === 'warn') finalExit = 1;
+      else if (report.mode === 'compare') {
+        if (report.summary?.skimmingCount > 0 || report.summary?.invalidReceiptCount > 0) finalExit = 2;
+        else if (report.summary?.warnCount > 0 || report.summary?.totalGateways === 0) finalExit = 1;
       }
     }
-    return 0;
+    if (gateResult && !gateResult.passed) {
+      for (const msg of gateResult.failures) {
+        stderr.write(`Gate FAIL: ${sanitizeText(msg, secrets)}\n`);
+      }
+      finalExit = Math.max(finalExit, gateResult.exitCode);
+    }
+    return finalExit;
   } catch (err) {
     stderr.write(`Error: ${sanitizeText(err?.message || String(err), secrets)}\n`);
     return 1;

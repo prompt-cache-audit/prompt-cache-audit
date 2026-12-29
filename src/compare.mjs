@@ -1,9 +1,10 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
-import { verifyReceipt } from './receipt.mjs';
+import { markVerifiedReceiptResult, verifyReceipt } from './receipt.mjs';
 import {
   compileSecretSanitizer,
   extendSecretSanitizer,
+  parseSafeJson,
   sanitizeText,
   sanitizeUrl,
 } from './redact.mjs';
@@ -14,26 +15,12 @@ import {
   extractHostOnly,
   fmtAuditTimestamp,
   normalizeCardTheme,
+  stripHttpProtocols,
 } from './share-card.mjs';
+import { computeTrustAssessment, detectSilentDowngrade, summarizeTrust } from './trust.mjs';
 
 const MAX_COMPARE_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_COMPARE_ENTRIES = 10_000;
-
-function arrayMin(numbers) {
-  let min = Infinity;
-  for (let i = 0; i < numbers.length; i++) {
-    if (numbers[i] < min) min = numbers[i];
-  }
-  return min;
-}
-
-function arrayMax(numbers) {
-  let max = -Infinity;
-  for (let i = 0; i < numbers.length; i++) {
-    if (numbers[i] > max) max = numbers[i];
-  }
-  return max;
-}
 
 function toSafeNonNegInt(value, fallback = 0) {
   const n = finiteOrNull(value);
@@ -132,12 +119,52 @@ function compareCodeUnits(a, b) {
   return 0;
 }
 
-function median(numbers) {
-  const valid = numbers.filter((n) => typeof n === 'number' && Number.isFinite(n)).sort((a, b) => a - b);
-  if (valid.length === 0) return null;
-  const mid = Math.floor(valid.length / 2);
-  if (valid.length % 2 === 1) return valid[mid];
-  return (valid[mid - 1] + valid[mid]) / 2;
+function cmpNumAsc(a, b) {
+  return a - b;
+}
+
+function medianFinite(numbers) {
+  const len = numbers.length;
+  if (len === 0) return null;
+  if (len === 1) return numbers[0];
+  numbers.sort(cmpNumAsc);
+  const mid = len >> 1;
+  if ((len & 1) === 1) return numbers[mid];
+  return (numbers[mid - 1] + numbers[mid]) / 2;
+}
+
+const HTTP_PROTO_TEST_RE = /https?:\/\//i;
+const DOWNGRADE_RISK_ORDER = Object.freeze({ none: 0, low: 1, medium: 2, high: 3 });
+
+function cleanCached(cache, value, maxChars, secrets) {
+  if (cache && typeof value === 'string') {
+    const key = `${maxChars}:${value}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    const cleaned = cleanSingleLine(value, maxChars, secrets);
+    if (cache.size < 512) cache.set(key, cleaned);
+    return cleaned;
+  }
+  return cleanSingleLine(value, maxChars, secrets);
+}
+
+function detectDowngradeCached(cache, reqModel, resModel) {
+  if (cache && typeof reqModel === 'string' && typeof resModel === 'string') {
+    const rReq = reqModel.trim();
+    const rRes = resModel.trim();
+    if (rReq === rRes) {
+      return { risk: 'none', flagged: false, requested: rReq || 'unknown', resolved: rRes || 'unknown', reason: null };
+    }
+    if (rReq.indexOf('\0') === -1 && rRes.indexOf('\0') === -1) {
+      const key = `${rReq}\0${rRes}`;
+      const hit = cache.get(key);
+      if (hit !== undefined) return hit;
+      const dg = detectSilentDowngrade(rReq, rRes);
+      if (cache.size < 512) cache.set(key, dg);
+      return dg;
+    }
+  }
+  return detectSilentDowngrade(reqModel, resModel);
 }
 
 function addSecretIfValid(outSet, val) {
@@ -152,7 +179,6 @@ function addSecretIfValid(outSet, val) {
       outSet.add(decoded);
     }
   } catch {
-    // Ignore malformed percent-encoding.
   }
 }
 
@@ -180,7 +206,6 @@ function collectUrlSecrets(rawUrl, outSet) {
       }
     }
   } catch {
-    // Not a parseable URL.
   }
 }
 
@@ -216,10 +241,33 @@ function assertValidProbeReport(report, indexLabel, secrets = []) {
   }
 }
 
-function stripUntrustedVerification(obj) {
+export function stripUntrustedVerification(obj) {
   if (!isPlainObject(obj)) return obj;
-  const { receiptVerification: _ignored, ...rest } = obj;
-  return rest;
+  const proto = Object.getPrototypeOf(obj);
+  if (
+    (proto === Object.prototype || proto === null) &&
+    !('receiptVerification' in obj) &&
+    !('trust' in obj) &&
+    !Object.hasOwn(obj, '__proto__') &&
+    !Object.hasOwn(obj, 'constructor') &&
+    !Object.hasOwn(obj, 'prototype')
+  ) {
+    return obj;
+  }
+  const clean = Object.create(null);
+  for (const key of Object.keys(obj)) {
+    if (
+      key === 'receiptVerification' ||
+      key === 'trust' ||
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype'
+    ) {
+      continue;
+    }
+    clean[key] = obj[key];
+  }
+  return clean;
 }
 
 function inferFileLabel(filePath) {
@@ -233,7 +281,13 @@ function unpackLoadedContainer(parsed, filePath, secrets) {
   const sourceFile = inferFileLabel(filePath);
   const attachSource = (item) => {
     if (!isPlainObject(item)) return item;
-    if (sourceFile && item.__sourceFile === undefined) {
+    if (sourceFile && !Object.hasOwn(item, '__sourceFile')) {
+      if (Object.getPrototypeOf(item) === null) {
+        const copy = Object.create(null);
+        Object.assign(copy, item);
+        copy.__sourceFile = sourceFile;
+        return copy;
+      }
       return { ...item, __sourceFile: sourceFile };
     }
     return item;
@@ -265,7 +319,6 @@ function unpackLoadedContainer(parsed, filePath, secrets) {
     }
   }
 
-  // Single probe report or single wrapper object
   if (parsed.mode === 'probe' || isPlainObject(parsed.report) || Array.isArray(parsed.runs)) {
     return [attachSource(stripUntrustedVerification(parsed))];
   }
@@ -275,10 +328,6 @@ function unpackLoadedContainer(parsed, filePath, secrets) {
   );
 }
 
-/**
- * Load one or more `--probe --json` files (each containing a single report,
- * an entry wrapper, or a JSON array of reports) safely from disk.
- */
 export function loadCompareInputs(inputPaths, options = {}) {
   const secrets = Array.isArray(options.secrets) ? options.secrets : [];
   if (!Array.isArray(inputPaths) || inputPaths.length === 0) {
@@ -325,7 +374,7 @@ export function loadCompareInputs(inputPaths, options = {}) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(text);
+      parsed = parseSafeJson(text);
     } catch {
       throw new Error(`Compare input is not valid JSON: ${sanitizeText(filePath, secrets)}`);
     }
@@ -336,7 +385,6 @@ export function loadCompareInputs(inputPaths, options = {}) {
 }
 
 function resolveTrustedPublicKey(label, host, receipt, options) {
-  // Never trust a publicKey embedded inside an untrusted JSON compare entry.
   const keyMap = isPlainObject(options.publicKeys) ? options.publicKeys : null;
   if (keyMap) {
     const keyId =
@@ -463,8 +511,6 @@ function verifyEntryReceipts(runs, item, label, host, options, secrets) {
     };
   }
 
-  // If aggregated across multiple runs and only some runs carried a receipt,
-  // refuse to present the entire multi-run entry as fully verified.
   if (runs.length > 1 && runsWithReceipt.length < runs.length) {
     return {
       status: 'unverified',
@@ -480,7 +526,7 @@ function verifyEntryReceipts(runs, item, label, host, options, secrets) {
     };
   }
 
-  return {
+  return markVerifiedReceiptResult({
     status: 'verified',
     verified: true,
     keyId: cleanSingleLine(lastVerified.keyId, 24, secrets),
@@ -489,10 +535,16 @@ function verifyEntryReceipts(runs, item, label, host, options, secrets) {
     issuer: lastVerified.issuer ? cleanSingleLine(lastVerified.issuer, 40, secrets) : null,
     reason: null,
     summary: sanitizeText(lastVerified.summary, secrets),
-  };
+  });
 }
 
-function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAggregateDiscarded = false } = {}) {
+function normalizeSingleInput(
+  rawItem,
+  idx,
+  options,
+  globalSecretPlan,
+  { skipAggregateDiscarded = false, alreadyValidated = false } = {}
+) {
   if (!isPlainObject(rawItem)) {
     throw new Error(`Invalid compare input at index ${idx}: expected a JSON object`);
   }
@@ -514,12 +566,19 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
     if (rawItem.runs.length === 0) {
       throw new Error(`Invalid compare entry at index ${idx}: "runs" array must not be empty`);
     }
-    runs = rawItem.runs.map((r, rIdx) => {
-      const cleaned = stripUntrustedVerification(r);
-      collectEmbeddedSecrets(cleaned, itemSecretSet);
-      assertValidProbeReport(cleaned, `${idx}.runs[${rIdx}]`, lazyErrSecrets);
-      return cleaned;
-    });
+    if (alreadyValidated) {
+      runs = rawItem.runs;
+      for (let i = 0; i < runs.length; i++) {
+        collectEmbeddedSecrets(runs[i], itemSecretSet);
+      }
+    } else {
+      runs = rawItem.runs.map((r, rIdx) => {
+        const cleaned = stripUntrustedVerification(r);
+        collectEmbeddedSecrets(cleaned, itemSecretSet);
+        assertValidProbeReport(cleaned, `${idx}.runs[${rIdx}]`, lazyErrSecrets);
+        return cleaned;
+      });
+    }
     explicitLabel = rawItem.label ?? rawItem.name ?? rawItem.gateway ?? null;
     customGatewayInputPerMTok = finiteOrNull(
       rawItem.gatewayInputPerMTok ?? rawItem.effectiveInputPerMTokUsd
@@ -543,13 +602,29 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
     );
   }
 
-  const secrets =
-    itemSecretSet.size > 0
-      ? extendSecretSanitizer(globalSecretPlan, [...itemSecretSet])
-      : globalSecretPlan;
+  const useSharedCaches = itemSecretSet.size === 0;
+  const secrets = useSharedCaches
+    ? globalSecretPlan
+    : extendSecretSanitizer(globalSecretPlan, [...itemSecretSet]);
+  const cleanCache = useSharedCaches ? options._cleanCache : null;
+  const urlCache = useSharedCaches ? options._urlCache : null;
+  const dgCache = options._downgradeCache;
+
   const primary = runs[0];
-  const sanitizedEndpoint = sanitizeUrl(primary.endpoint || 'https://unknown.invalid', secrets);
-  const host = extractHostOnly(sanitizedEndpoint, secrets);
+  const rawEndpoint = primary.endpoint || 'https://unknown.invalid';
+  let sanitizedEndpoint;
+  let host;
+  const cachedUrl = urlCache && typeof rawEndpoint === 'string' ? urlCache.get(rawEndpoint) : undefined;
+  if (cachedUrl !== undefined) {
+    sanitizedEndpoint = cachedUrl.sanitizedEndpoint;
+    host = cachedUrl.host;
+  } else {
+    sanitizedEndpoint = sanitizeUrl(rawEndpoint, secrets);
+    host = extractHostOnly(sanitizedEndpoint, secrets);
+    if (urlCache && typeof rawEndpoint === 'string' && urlCache.size < 512) {
+      urlCache.set(rawEndpoint, { sanitizedEndpoint, host });
+    }
+  }
 
   const rawLabel =
     typeof explicitLabel === 'string' && explicitLabel.trim()
@@ -557,7 +632,7 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
       : host !== 'custom endpoint' && host !== 'unknown.invalid'
         ? host
         : sourceFile || `gateway-${idx + 1}`;
-  const label = cleanSingleLine(rawLabel, 48, secrets) || `gateway-${idx + 1}`;
+  const label = cleanCached(cleanCache, rawLabel, 48, secrets) || `gateway-${idx + 1}`;
 
   const rawBaseInputPerMTok =
     customGatewayInputPerMTok !== null && customGatewayInputPerMTok >= 0
@@ -568,7 +643,8 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
       ? rawBaseInputPerMTok
       : null;
 
-  const model = cleanSingleLine(
+  const model = cleanCached(
+    cleanCache,
     primary.resolvedModel || primary.requestedModel || 'unknown',
     48,
     secrets
@@ -579,7 +655,7 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
       inputIndex: idx,
       label,
       explicitLabel: Boolean(explicitLabel),
-      sourceFile: sourceFile ? cleanSingleLine(sourceFile, 48, secrets) : null,
+      sourceFile: sourceFile ? cleanCached(cleanCache, sourceFile, 48, secrets) : null,
       model,
       host,
       metrics: {
@@ -595,48 +671,150 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
     };
   }
 
-  const provider = cleanSingleLine(primary.provider || 'unknown', 24, secrets);
+  const provider = cleanCached(cleanCache, primary.provider || 'unknown', 24, secrets);
 
-  // Aggregate verdicts across runs (worst verdict governs)
   let worstVerdict = 'pass';
-  for (const r of runs) {
-    const v = String(r.verdict || '').toLowerCase();
-    if (VERDICT_RANK[v] > VERDICT_RANK[worstVerdict]) {
+  let worstVerdictRank = 0;
+  let worstModelRun = primary;
+  let worstModelRisk = -1;
+  let lastReq = null;
+  let lastRes = null;
+  let lastDg = null;
+
+  const runCount = runs.length;
+  const hitRatios = new Array(runCount);
+  const prefixRatios = new Array(runCount);
+  const discountRatios = new Array(runCount);
+  const multipliers = new Array(runCount);
+  const billedRatios = [];
+  const ttft1List = [];
+  const ttft2List = [];
+  let ttft2Min = Infinity;
+  let ttft2Max = -Infinity;
+  const probeCostList = [];
+  const tokenImpliedList = [];
+  const seenRawReasons = new Set();
+  const reasonSet = new Set();
+  let streamTruncated = false;
+  let tokenSourceRun = null;
+
+  for (let i = 0; i < runCount; i++) {
+    const r = runs[i];
+    const rm = r.metrics;
+
+    const v = typeof r.verdict === 'string' ? r.verdict.toLowerCase() : '';
+    const vRank = VERDICT_RANK[v];
+    if (vRank > worstVerdictRank) {
       worstVerdict = v;
+      worstVerdictRank = vRank;
+    }
+
+    const rReq = r.requestedModel || r.resolvedModel || 'unknown';
+    const rRes = r.resolvedModel || 'unknown';
+    let dg;
+    if (rReq === lastReq && rRes === lastRes) {
+      dg = lastDg;
+    } else {
+      dg = detectDowngradeCached(dgCache, rReq, rRes);
+      lastReq = rReq;
+      lastRes = rRes;
+      lastDg = dg;
+    }
+    const dgRank = DOWNGRADE_RISK_ORDER[dg.risk] ?? 0;
+    if (dgRank > worstModelRisk) {
+      worstModelRisk = dgRank;
+      worstModelRun = r;
+    }
+
+    hitRatios[i] = clamp01(rm.cachePassThroughRatio);
+    prefixRatios[i] = clamp01(rm.prefixCoverageRatio ?? rm.cachePassThroughRatio);
+    const effDisc = finiteOr(rm.effectiveDiscountRatio, 0);
+    discountRatios[i] = effDisc;
+    const effMult = finiteOrNull(rm.effectiveInputMultiplier);
+    multipliers[i] = effMult !== null && effMult >= 0 ? effMult : Math.max(0, 1 - effDisc);
+
+    const billed = finiteOrNull(rm.billedDiscountRatio);
+    if (billed !== null) billedRatios.push(billed);
+
+    const u1 = r.turns?.turn1?.usage;
+    const u2 = r.turns?.turn2?.usage;
+    const t1 = finiteOrNull(rm.ttftTurn1Ms ?? r.turns?.turn1?.ttftMs);
+    if (t1 !== null && t1 >= 0) ttft1List.push(t1);
+    const t2 = finiteOrNull(rm.ttftTurn2Ms ?? r.turns?.turn2?.ttftMs);
+    if (t2 !== null && t2 >= 0) {
+      ttft2List.push(t2);
+      if (t2 < ttft2Min) ttft2Min = t2;
+      if (t2 > ttft2Max) ttft2Max = t2;
+    }
+    const pCost = finiteOrNull(rm.estimatedProbeCostUsd);
+    if (pCost !== null && pCost >= 0) probeCostList.push(pCost);
+    const tImp = finiteOrNull(rm.tokenImpliedDiscountRatio);
+    if (tImp !== null) tokenImpliedList.push(tImp);
+
+    if (Array.isArray(r.reasons)) {
+      for (let j = 0; j < r.reasons.length; j++) {
+        const rawReason = r.reasons[j];
+        const rawStr = typeof rawReason === 'string' ? rawReason : String(rawReason);
+        if (!rawStr || seenRawReasons.has(rawStr)) continue;
+        seenRawReasons.add(rawStr);
+        const cleanedReason = cleanCached(cleanCache, rawStr, 64, secrets);
+        if (cleanedReason) reasonSet.add(cleanedReason);
+      }
+    }
+
+    if (
+      !streamTruncated &&
+      (r.turns?.turn1?.streamTruncated === true ||
+        r.turns?.turn2?.streamTruncated === true ||
+        r.turns?.turn1?.stopReason === 'truncated' ||
+        r.turns?.turn2?.stopReason === 'truncated' ||
+        r.streamTruncated === true)
+    ) {
+      streamTruncated = true;
+    }
+
+    if (tokenSourceRun === null) {
+      const t1Tok = finiteOrNull(u1?.totalInputTokens ?? rm?.turn1TotalInputTokens) ?? 0;
+      const t2Tok = finiteOrNull(u2?.totalInputTokens ?? rm?.turn2TotalInputTokens) ?? 0;
+      const w1 = u1 && (u1.cacheWrite5mTokens !== undefined || u1.cacheWrite1hTokens !== undefined)
+        ? finiteOrNull((u1.cacheWrite5mTokens ?? 0) + (u1.cacheWrite1hTokens ?? 0)) ?? 0
+        : finiteOrNull(rm?.turn1CacheWriteTokens) ?? 0;
+      const w2 = u2 && (u2.cacheWrite5mTokens !== undefined || u2.cacheWrite1hTokens !== undefined)
+        ? finiteOrNull((u2.cacheWrite5mTokens ?? 0) + (u2.cacheWrite1hTokens ?? 0)) ?? 0
+        : finiteOrNull(rm?.turn2CacheWriteTokens) ?? 0;
+      const r2 = finiteOrNull(u2?.cacheReadTokens ?? rm?.turn2CacheReadTokens);
+      const rewrite = t2Tok >= 1024 && w2 > t2Tok * 0.25;
+      const growth = t1Tok >= 256 && t2Tok > t1Tok + Math.max(64, t1Tok * 0.08);
+      const zeroRead = r2 !== null && t2Tok >= 1024 && (w1 > 0 ? r2 < w1 * 0.15 : r2 < t2Tok * 0.15);
+      if (rewrite || growth || zeroRead) {
+        tokenSourceRun = r;
+      }
     }
   }
 
-  const hitRatios = runs.map((r) => clamp01(r.metrics.cachePassThroughRatio));
-  const prefixRatios = runs.map((r) =>
-    clamp01(r.metrics.prefixCoverageRatio ?? r.metrics.cachePassThroughRatio)
+  if (tokenSourceRun === null) tokenSourceRun = primary;
+
+  const requestedModel = cleanCached(
+    cleanCache,
+    worstModelRun.requestedModel || worstModelRun.resolvedModel || model,
+    48,
+    secrets
   );
-  const discountRatios = runs.map((r) => finiteOr(r.metrics.effectiveDiscountRatio, 0));
-  const multipliers = runs.map((r) => {
-    const m = finiteOrNull(r.metrics.effectiveInputMultiplier);
-    if (m !== null && m >= 0) return m;
-    return Math.max(0, 1 - finiteOr(r.metrics.effectiveDiscountRatio, 0));
-  });
-  const billedRatios = runs
-    .map((r) => finiteOrNull(r.metrics.billedDiscountRatio))
-    .filter((v) => v !== null);
-  const ttft1List = runs
-    .map((r) => finiteOrNull(r.metrics.ttftTurn1Ms ?? r.turns?.turn1?.ttftMs))
-    .filter((v) => v !== null && v >= 0);
-  const ttft2List = runs
-    .map((r) => finiteOrNull(r.metrics.ttftTurn2Ms ?? r.turns?.turn2?.ttftMs))
-    .filter((v) => v !== null && v >= 0);
-  const probeCostList = runs
-    .map((r) => finiteOrNull(r.metrics.estimatedProbeCostUsd))
-    .filter((v) => v !== null && v >= 0);
+  const resolvedModel = cleanCached(
+    cleanCache,
+    worstModelRun.resolvedModel || (worstModelRun.requestedModel ? 'unknown' : model),
+    48,
+    secrets
+  );
 
-  const cachePassThroughRatio = round4(median(hitRatios) ?? 0);
-  const prefixCoverageRatio = round4(median(prefixRatios) ?? cachePassThroughRatio);
-  const effectiveDiscountRatio = round4(median(discountRatios) ?? 0);
-  const effectiveInputMultiplier = round4(median(multipliers) ?? 1);
-  const billedDiscountRatio = billedRatios.length > 0 ? round4(median(billedRatios)) : null;
+  const cachePassThroughRatio = round4(medianFinite(hitRatios) ?? 0);
+  const prefixCoverageRatio = round4(medianFinite(prefixRatios) ?? cachePassThroughRatio);
+  const effectiveDiscountRatio = round4(medianFinite(discountRatios) ?? 0);
+  const effectiveInputMultiplier = round4(medianFinite(multipliers) ?? 1);
+  const billedDiscountRatio = billedRatios.length > 0 ? round4(medianFinite(billedRatios)) : null;
 
-  const ttftTurn1Ms = ttft1List.length > 0 ? round2(median(ttft1List)) : null;
-  const ttftTurn2Ms = ttft2List.length > 0 ? round2(median(ttft2List)) : null;
+  const ttftTurn1Ms = ttft1List.length > 0 ? round2(medianFinite(ttft1List)) : null;
+  const ttftTurn2Ms = ttft2List.length > 0 ? round2(medianFinite(ttft2List)) : null;
   const rawSpeedup =
     ttftTurn1Ms !== null && ttftTurn1Ms > 0 && ttftTurn2Ms !== null && ttftTurn2Ms > 0
       ? ttftTurn1Ms / ttftTurn2Ms
@@ -650,12 +828,12 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
   let latencyDriftMs = null;
   let driftSource = 'unavailable';
   const explicitDrift =
-    runs.length === 1 ? finiteOrNull(primary.metrics.latencyDriftMs ?? primary.metrics.ttftDriftMs) : null;
+    runCount === 1 ? finiteOrNull(primary.metrics.latencyDriftMs ?? primary.metrics.ttftDriftMs) : null;
   if (explicitDrift !== null && explicitDrift >= 0) {
     latencyDriftMs = round2(explicitDrift);
     driftSource = 'explicit';
-  } else if (runs.length > 1 && ttft2List.length >= 2) {
-    const spread = arrayMax(ttft2List) - arrayMin(ttft2List);
+  } else if (runCount > 1 && ttft2List.length >= 2) {
+    const spread = ttft2Max - ttft2Min;
     latencyDriftMs = Number.isFinite(spread) ? round2(spread) : null;
     driftSource = latencyDriftMs !== null ? 'cross_run_spread' : 'unavailable';
   } else if (ttftDeltaMs !== null) {
@@ -671,16 +849,9 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
       : null;
 
   const estimatedProbeCostUsd =
-    probeCostList.length > 0 ? round6(median(probeCostList)) : null;
+    probeCostList.length > 0 ? round6(medianFinite(probeCostList)) : null;
 
-  const reasons = [
-    ...new Set(
-      runs
-        .flatMap((r) => (Array.isArray(r.reasons) ? r.reasons : []))
-        .map((reason) => cleanSingleLine(String(reason), 64, secrets))
-        .filter(Boolean)
-    ),
-  ];
+  const reasons = reasonSet.size > 0 ? [...reasonSet] : [];
 
   const receiptVerification = verifyEntryReceipts(
     runs,
@@ -691,24 +862,44 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
     secrets
   );
 
-  const verdictSummary = cleanSingleLine(primary.verdictSummary || '', 220, secrets);
+  const verdictSummary = cleanCached(cleanCache, primary.verdictSummary || '', 220, secrets);
+  const tokenImpliedDiscountRatio =
+    tokenImpliedList.length > 0 ? round4(medianFinite(tokenImpliedList)) : null;
+  const t1TotalInput = finiteOrNull(tokenSourceRun.turns?.turn1?.usage?.totalInputTokens ?? tokenSourceRun.metrics?.turn1TotalInputTokens);
+  const t2TotalInput = finiteOrNull(tokenSourceRun.turns?.turn2?.usage?.totalInputTokens ?? tokenSourceRun.metrics?.turn2TotalInputTokens);
+  const t1CacheWrite = finiteOrNull(
+    tokenSourceRun.turns?.turn1?.usage
+      ? (tokenSourceRun.turns.turn1.usage.cacheWrite5mTokens ?? 0) + (tokenSourceRun.turns.turn1.usage.cacheWrite1hTokens ?? 0)
+      : tokenSourceRun.metrics?.turn1CacheWriteTokens
+  );
+  const t2CacheWrite = finiteOrNull(
+    tokenSourceRun.turns?.turn2?.usage
+      ? (tokenSourceRun.turns.turn2.usage.cacheWrite5mTokens ?? 0) + (tokenSourceRun.turns.turn2.usage.cacheWrite1hTokens ?? 0)
+      : tokenSourceRun.metrics?.turn2CacheWriteTokens
+  );
+  const t2CacheRead = finiteOrNull(tokenSourceRun.turns?.turn2?.usage?.cacheReadTokens ?? tokenSourceRun.metrics?.turn2CacheReadTokens);
+  const expectedPrefixChars = finiteOrNull(tokenSourceRun.expectedPrefixChars ?? tokenSourceRun.metrics?.expectedPrefixChars);
 
-  return {
+  const entryObj = {
     inputIndex: idx,
     label,
     explicitLabel: Boolean(explicitLabel),
-    sourceFile: sourceFile ? cleanSingleLine(sourceFile, 48, secrets) : null,
+    sourceFile: sourceFile ? cleanCached(cleanCache, sourceFile, 48, secrets) : null,
     provider,
     model,
+    requestedModel,
+    resolvedModel,
     endpoint: sanitizedEndpoint,
     host,
     runCount: runs.length,
     verdict: worstVerdict,
     verdictSummary,
     reasons,
+    streamTruncated,
     metrics: {
       cachePassThroughRatio,
       prefixCoverageRatio,
+      tokenImpliedDiscountRatio,
       effectiveDiscountRatio,
       effectiveInputMultiplier,
       billedDiscountRatio,
@@ -722,6 +913,14 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
       latencyDriftMs,
       cohortLatencyDriftMs: null,
       driftSource,
+      ...(t1TotalInput !== null ? { turn1TotalInputTokens: Math.max(0, Math.round(t1TotalInput)) } : {}),
+      ...(t2TotalInput !== null ? { turn2TotalInputTokens: Math.max(0, Math.round(t2TotalInput)) } : {}),
+      ...(t1CacheWrite !== null ? { turn1CacheWriteTokens: Math.max(0, Math.round(t1CacheWrite)) } : {}),
+      ...(t2CacheWrite !== null ? { turn2CacheWriteTokens: Math.max(0, Math.round(t2CacheWrite)) } : {}),
+      ...(t2CacheRead !== null ? { turn2CacheReadTokens: Math.max(0, Math.round(t2CacheRead)) } : {}),
+      ...(expectedPrefixChars !== null && expectedPrefixChars > 0 ? { expectedPrefixChars: Math.round(expectedPrefixChars) } : {}),
+      ...(finiteOrNull(primary.metrics?.p50LatencyMs) !== null ? { p50LatencyMs: round2(finiteOrNull(primary.metrics.p50LatencyMs)) } : {}),
+      ...(finiteOrNull(primary.metrics?.p95LatencyMs) !== null ? { p95LatencyMs: round2(finiteOrNull(primary.metrics.p95LatencyMs)) } : {}),
     },
     receiptVerification,
     timestamp: primary.timestamp || null,
@@ -733,6 +932,18 @@ function normalizeSingleInput(rawItem, idx, options, globalSecretPlan, { skipAgg
       ...(Array.isArray(rawItem.__extraReceipts) ? rawItem.__extraReceipts : []),
     ],
   };
+  entryObj.trust = computeTrustAssessment(entryObj, {
+    runs,
+    secrets,
+    thresholds: options.thresholds,
+  });
+  if (entryObj.trust.latency.p50Ms !== null && entryObj.metrics.p50LatencyMs === undefined) {
+    entryObj.metrics.p50LatencyMs = entryObj.trust.latency.p50Ms;
+  }
+  if (entryObj.trust.latency.p95Ms !== null && entryObj.metrics.p95LatencyMs === undefined) {
+    entryObj.metrics.p95LatencyMs = entryObj.trust.latency.p95Ms;
+  }
+  return entryObj;
 }
 
 function disambiguateLabels(entries) {
@@ -757,8 +968,9 @@ function disambiguateLabels(entries) {
 
 function aggregateByGateway(entries, options, secrets) {
   const groups = new Map();
-  for (const e of entries) {
-    const key = JSON.stringify([e.label, e.host, e.model]);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const key = `${e.label.length}:${e.label}|${e.host.length}:${e.host}|${e.model}`;
     let group = groups.get(key);
     if (!group) {
       group = {
@@ -775,9 +987,13 @@ function aggregateByGateway(entries, options, secrets) {
     ) {
       group.customGatewayInputPerMTok = e.metrics.baseInputPerMTokUsd;
     }
-    group.runs.push(...e._rawRuns);
+    for (let j = 0; j < e._rawRuns.length; j++) {
+      group.runs.push(e._rawRuns[j]);
+    }
     if (Array.isArray(e._extraReceipts) && e._extraReceipts.length > 0) {
-      group.extraReceipts.push(...e._extraReceipts);
+      for (let j = 0; j < e._extraReceipts.length; j++) {
+        group.extraReceipts.push(e._extraReceipts[j]);
+      }
     }
   }
 
@@ -792,7 +1008,8 @@ function aggregateByGateway(entries, options, secrets) {
       },
       idx,
       options,
-      secrets
+      secrets,
+      { alreadyValidated: true }
     )
   );
 }
@@ -806,16 +1023,6 @@ function compareNullableAsc(a, b) {
   return a - b;
 }
 
-/**
- * Compare and rank multiple `--probe --json` reports across gateways.
- * Sort priority:
- *   1. Verdict tier (pass < warn < skimming)
- *   2. Realized cache hit rate (DESC)
- *   3. Real effective cost multiplier / USD per MTok (ASC)
- *   4. Warm Turn 2 TTFT (ASC)
- *   5. Latency drift (ASC)
- *   6. Ed25519 receipt verification status (verified < unverified < none < invalid)
- */
 export function compareProbes(inputs, options = {}) {
   if (!Array.isArray(inputs)) {
     throw new Error('compareProbes expects an array of probe reports');
@@ -863,6 +1070,9 @@ export function compareProbes(inputs, options = {}) {
     ...options,
     _parsedKeyCache: new Map(),
     _verifiedSigCache: new Map(),
+    _cleanCache: new Map(),
+    _urlCache: new Map(),
+    _downgradeCache: new Map(),
   };
   let normalized = inputs.map((item, idx) =>
     normalizeSingleInput(item, idx, internalOptions, secrets, {
@@ -876,32 +1086,40 @@ export function compareProbes(inputs, options = {}) {
     disambiguateLabels(normalized);
   }
 
-  // Strip internal raw run buffers before returning
   const entries = normalized.map(({ _rawRuns: _drop, _extraReceipts: _dropExtra, ...rest }) => rest);
 
-  // Cohort fastest Turn 2 TTFT (prefer passing gateways as baseline if any exist)
-  const passingTtft2 = entries
-    .filter((e) => e.verdict === 'pass' && e.metrics.ttftTurn2Ms !== null)
-    .map((e) => e.metrics.ttftTurn2Ms);
-  const allTtft2 = entries
-    .filter((e) => e.metrics.ttftTurn2Ms !== null)
-    .map((e) => e.metrics.ttftTurn2Ms);
+  let minPassTtft2 = Infinity;
+  let minAllTtft2 = Infinity;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const t2 = e.metrics.ttftTurn2Ms;
+    if (t2 !== null) {
+      if (t2 < minAllTtft2) minAllTtft2 = t2;
+      if (e.verdict === 'pass' && t2 < minPassTtft2) minPassTtft2 = t2;
+    }
+  }
   const minTtftTurn2Ms =
-    passingTtft2.length > 0
-      ? arrayMin(passingTtft2)
-      : allTtft2.length > 0
-        ? arrayMin(allTtft2)
+    minPassTtft2 !== Infinity
+      ? minPassTtft2
+      : minAllTtft2 !== Infinity
+        ? minAllTtft2
         : null;
 
-  for (const e of entries) {
-    if (e.metrics.ttftTurn2Ms !== null && minTtftTurn2Ms !== null) {
-      e.metrics.cohortLatencyDriftMs = round2(Math.max(0, e.metrics.ttftTurn2Ms - minTtftTurn2Ms));
+  if (minTtftTurn2Ms !== null) {
+    for (let i = 0; i < entries.length; i++) {
+      const m = entries[i].metrics;
+      if (m.ttftTurn2Ms !== null) {
+        m.cohortLatencyDriftMs = round2(Math.max(0, m.ttftTurn2Ms - minTtftTurn2Ms));
+      }
     }
   }
 
   entries.sort((a, b) => {
     const verdictCmp = VERDICT_RANK[a.verdict] - VERDICT_RANK[b.verdict];
     if (verdictCmp !== 0) return verdictCmp;
+
+    const tamperCmp = Number(Boolean(a.trust?.tamperDetected)) - Number(Boolean(b.trust?.tamperDetected));
+    if (tamperCmp !== 0) return tamperCmp;
 
     const hitDiff = b.metrics.cachePassThroughRatio - a.metrics.cachePassThroughRatio;
     if (Math.abs(hitDiff) > 1e-6) return hitDiff;
@@ -945,8 +1163,11 @@ export function compareProbes(inputs, options = {}) {
   let skimmingCount = 0;
   let verifiedCount = 0;
   let invalidReceiptCount = 0;
+  let bestCacheHitRatio = 0;
+  let bestEffectiveMultiplier = Infinity;
 
-  entries.forEach((entry, idx) => {
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx];
     entry.rank = idx + 1;
     if (entry.verdict === 'pass') passCount += 1;
     else if (entry.verdict === 'warn') warnCount += 1;
@@ -954,7 +1175,14 @@ export function compareProbes(inputs, options = {}) {
 
     if (entry.receiptVerification.status === 'verified') verifiedCount += 1;
     else if (entry.receiptVerification.status === 'invalid') invalidReceiptCount += 1;
-  });
+
+    if (entry.metrics.cachePassThroughRatio > bestCacheHitRatio) {
+      bestCacheHitRatio = entry.metrics.cachePassThroughRatio;
+    }
+    if (entry.metrics.effectiveInputMultiplier < bestEffectiveMultiplier) {
+      bestEffectiveMultiplier = entry.metrics.effectiveInputMultiplier;
+    }
+  }
 
   const status =
     skimmingCount > 0 || invalidReceiptCount > 0
@@ -964,14 +1192,6 @@ export function compareProbes(inputs, options = {}) {
         : 'pass';
 
   const best = entries[0] || null;
-  const bestCacheHitRatio = entries.reduce(
-    (max, e) => Math.max(max, e.metrics.cachePassThroughRatio),
-    0
-  );
-  const bestEffectiveMultiplier = entries.reduce(
-    (min, e) => Math.min(min, e.metrics.effectiveInputMultiplier),
-    Infinity
-  );
 
   return {
     mode: 'compare',
@@ -999,6 +1219,7 @@ export function compareProbes(inputs, options = {}) {
         ? round4(bestEffectiveMultiplier)
         : null,
       minTtftTurn2Ms: minTtftTurn2Ms !== null ? round2(minTtftTurn2Ms) : null,
+      trust: summarizeTrust(entries, { trusted: true }),
     },
     entries,
   };
@@ -1076,7 +1297,14 @@ function fmtSpeedupCompact(ratio) {
 }
 
 function cleanSvgText(value, maxChars, secrets = []) {
-  return cleanSingleLine(safeStr(value).replace(/https?:\/\//gi, ''), maxChars, secrets);
+  const first = cleanSingleLine(value, 0, secrets);
+  if (HTTP_PROTO_TEST_RE.test(first)) {
+    return cleanSingleLine(stripHttpProtocols(first), maxChars, secrets);
+  }
+  if (!maxChars || first.length <= maxChars) return first;
+  const codePoints = Array.from(first);
+  if (codePoints.length <= maxChars) return first;
+  return `${codePoints.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}\u2026`;
 }
 
 function fmtPct(ratio) {
@@ -1134,9 +1362,6 @@ function fmtReceiptMd(rv, secrets = []) {
   return `unverified${rv.keyId ? ` (\`${escapeMdInlineCode(rv.keyId, secrets)}\`)` : ''}`;
 }
 
-/**
- * Format a multi-gateway compare report as reproducible GitHub-Flavored Markdown.
- */
 export function formatCompareMarkdown(report, options = {}) {
   if (!report || report.mode !== 'compare') {
     throw new Error('formatCompareMarkdown requires a valid compare report');
@@ -1200,13 +1425,16 @@ export function formatCompareMarkdown(report, options = {}) {
         : fmtMs(m.ttftTurn2Ms);
     const driftStr = fmtDriftLabel(m, toSafePositiveInt(e.runCount, 1));
 
+    const ownRv = Object.hasOwn(e, 'receiptVerification') ? e.receiptVerification : null;
     lines.push(
-      `| #${safeRank} | ${escapeMdCell(e.label, secrets)} | ${fmtVerdictMd(e.verdict)} | \`${escapeMdInlineCode(e.model, secrets)}\` | ${fmtPct(m.cachePassThroughRatio)} | ${escapeMdCell(costParts.join(' \u00B7 '), secrets)} | ${escapeMdCell(ttftStr, secrets)} | ${escapeMdCell(driftStr, secrets)} | ${fmtReceiptMd(e.receiptVerification, secrets)} |`
+      `| #${safeRank} | ${escapeMdCell(e.label, secrets)} | ${fmtVerdictMd(e.verdict)} | \`${escapeMdInlineCode(e.model, secrets)}\` | ${fmtPct(m.cachePassThroughRatio)} | ${escapeMdCell(costParts.join(' \u00B7 '), secrets)} | ${escapeMdCell(ttftStr, secrets)} | ${escapeMdCell(driftStr, secrets)} | ${fmtReceiptMd(ownRv, secrets)} |`
     );
   }
 
   const flagged = rawEntries.filter(
-    (e) => e.verdict !== 'pass' || e.receiptVerification?.status === 'invalid'
+    (e) =>
+      e.verdict !== 'pass' ||
+      (Object.hasOwn(e, 'receiptVerification') && e.receiptVerification?.status === 'invalid')
   );
   if (flagged.length > 0) {
     lines.push('');
@@ -1217,9 +1445,10 @@ export function formatCompareMarkdown(report, options = {}) {
       const safeRank = toSafePositiveInt(e.rank, i + 1);
       const safeVerdict = escapeMdCell(String(e.verdict || 'unknown').toUpperCase(), secrets);
       const reasonList = Array.isArray(e.reasons) && e.reasons.length ? e.reasons.join(', ') : 'n/a';
+      const ownRv = Object.hasOwn(e, 'receiptVerification') ? e.receiptVerification : null;
       const receiptNote =
-        e.receiptVerification?.status === 'invalid'
-          ? ` | receipt: INVALID (${e.receiptVerification.reason || 'mismatch'})`
+        ownRv?.status === 'invalid'
+          ? ` | receipt: INVALID (${ownRv.reason || 'mismatch'})`
           : '';
       lines.push(
         `- **#${safeRank} ${escapeMdCell(e.label, secrets)} [${safeVerdict}]**: ${escapeMdCell(e.verdictSummary || reasonList, secrets)} (signals: \`${escapeMdInlineCode(reasonList, secrets)}\`${escapeMdCell(receiptNote, secrets)})`
@@ -1262,10 +1491,6 @@ function renderSmallShield(x, y, color) {
   ].join('');
 }
 
-/**
- * Render a high-contrast 16:9 (1280x720) dark/light SVG leaderboard share card
- * with strict XML escaping, secret redaction, and zero external resources.
- */
 export function renderCompareCard(report, options = {}) {
   if (!report || report.mode !== 'compare') {
     throw new Error('renderCompareCard requires a valid compare report');
@@ -1321,25 +1546,17 @@ export function renderCompareCard(report, options = {}) {
     },
   ];
 
-  // Position top-right verdict summary pills right-to-left
   let cursorX = 1244;
-  const headerPillsSvg = [...summaryPills]
-    .reverse()
-    .map((pill) => {
-      const w = Math.max(82, Math.round(32 + pill.text.length * 7.6));
-      cursorX -= w;
-      const x = cursorX;
-      cursorX -= 10;
-      return [
-        `    <g>`,
-        `      <rect x="${x}" y="38" width="${w}" height="28" rx="14" fill="${pill.tone.bg}" stroke="${pill.tone.border}" stroke-width="1.2"/>`,
-        `      <circle cx="${x + 14}" cy="52" r="3.4" fill="${pill.tone.dot}"/>`,
-        `      <text x="${x + 24}" y="56" fill="${pill.tone.text}" font-family="${FONT_MONO}" font-size="11" font-weight="700" letter-spacing="0.05em">${escapeXml(pill.text)}</text>`,
-        `    </g>`,
-      ].join('\n');
-    })
-    .reverse()
-    .join('\n');
+  const pillChunks = new Array(summaryPills.length);
+  for (let i = summaryPills.length - 1; i >= 0; i--) {
+    const pill = summaryPills[i];
+    const w = Math.max(82, Math.round(32 + pill.text.length * 7.6));
+    cursorX -= w;
+    const x = cursorX;
+    cursorX -= 10;
+    pillChunks[i] = `    <g>\n      <rect x="${x}" y="38" width="${w}" height="28" rx="14" fill="${pill.tone.bg}" stroke="${pill.tone.border}" stroke-width="1.2"/>\n      <circle cx="${x + 14}" cy="52" r="3.4" fill="${pill.tone.dot}"/>\n      <text x="${x + 24}" y="56" fill="${pill.tone.text}" font-family="${FONT_MONO}" font-size="11" font-weight="700" letter-spacing="0.05em">${escapeXml(pill.text)}</text>\n    </g>`;
+  }
+  const headerPillsSvg = pillChunks.join('\n');
 
   const bestEntry = entries[0] || null;
   const topHitEntry =
@@ -1507,9 +1724,10 @@ export function renderCompareCard(report, options = {}) {
                   ? `T2-T1 ${fmtSignedMs(m.ttftDeltaMs)}`
                   : 'single run';
 
-            const rv = isPlainObject(entry.receiptVerification)
-              ? entry.receiptVerification
-              : { status: 'none' };
+            const rv =
+              Object.hasOwn(entry, 'receiptVerification') && isPlainObject(entry.receiptVerification)
+                ? entry.receiptVerification
+                : { status: 'none' };
             let rvTone = palette.tones.neutral;
             let rvText = 'NO RECEIPT';
             let rvSub = '';

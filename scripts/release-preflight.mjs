@@ -23,8 +23,8 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const MAX_TARBALL_BYTES = 100 * 1024;
-const MAX_UNPACKED_BYTES = 300 * 1024;
+const MAX_TARBALL_BYTES = 95 * 1024;
+const MAX_UNPACKED_BYTES = 400 * 1024;
 const ALLOWED_TARBALL_EXACT = new Set(['package.json', 'README.md', 'LICENSE']);
 const ALLOWED_TARBALL_PREFIXES = ['bin/', 'src/'];
 
@@ -32,13 +32,34 @@ const FORBIDDEN_PATTERNS = [
   { name: 'openai_sk_key', re: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: 'anthropic_sk_key', re: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/ },
   { name: 'google_api_key', re: /\bAIza[0-9A-Za-z_-]{20,}\b/ },
-  { name: 'github_pat', re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
+  { name: 'github_pat', re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
   { name: 'aws_access_key', re: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: 'private_key_block', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { name: 'jwt_token', re: /\beyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/ },
   { name: 'rfc1918_10_ip', re: /\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/ },
   { name: 'rfc1918_192_ip', re: /\b192\.168\.\d{1,3}\.\d{1,3}\b/ },
+  { name: 'brand_airgap_domain', re: new RegExp(['bh', 'b', 'tc'].join(''), 'i') },
+  { name: 'brand_airgap_api', re: new RegExp(['api\\.', 'bh', 'b', 'tc', '\\.xyz'].join(''), 'i') },
+  { name: 'brand_airgap_handle', re: new RegExp(['be', 'i', 'ha', 'i'].join(''), 'i') },
+  { name: 'brand_airgap_home', re: new RegExp(['\\/Users\\/', 'be', 'i', 'ha', 'i'].join(''), 'i') },
+  { name: 'brand_airgap_org', re: new RegExp(['sa', 'ts', '4', 'to', 'ke', 'ns'].join(''), 'i') },
+  { name: 'brand_airgap_shop', re: /\b1688\b/ },
+  { name: 'brand_airgap_cigar', re: new RegExp(['ci', 'gar'].join(''), 'i') },
+  { name: 'brand_airgap_wechat', re: new RegExp(`\\b(?:wxid_[A-Za-z0-9_-]{4,}|${['we', 'chat'].join('')}|${['wei', 'xin'].join('')})\\b`, 'i') },
+  { name: 'cjk_chars', re: /[\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF00-\uFFEF]/ },
 ];
+const CONFUSABLES = {
+  '\u0430': 'a', '\u0410': 'a', '\u03b1': 'a', '\u0391': 'a',
+  '\u0432': 'b', '\u0412': 'b', '\u03b2': 'b', '\u0392': 'b',
+  '\u0441': 'c', '\u0421': 'c', '\u0435': 'e', '\u0415': 'e',
+  '\u043d': 'h', '\u041d': 'h', '\u0456': 'i', '\u0406': 'i',
+  '\u043e': 'o', '\u041e': 'o', '\u03bf': 'o', '\u039f': 'o',
+  '\u0440': 'p', '\u0420': 'p', '\u0455': 's', '\u0405': 's',
+  '\u0442': 't', '\u0422': 't', '\u0445': 'x', '\u0425': 'x',
+};
+const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLES).join('')}]`, 'g');
+const normalizeScanText = (t) =>
+  t.normalize('NFKD').replace(/[\p{Cf}\p{Cc}\p{Co}\p{Mn}\p{Me}]/gu, '').replace(CONFUSABLE_RE, (c) => CONFUSABLES[c] ?? c);
 
 function fail(message) {
   console.error(`[preflight] FAIL: ${message}`);
@@ -67,8 +88,11 @@ function checkPackageMetadata() {
     fail(`Invalid semver version: ${pkg.version}`);
   }
   if (pkg.license !== 'MIT') fail(`Expected MIT license, got: ${pkg.license}`);
-  if (Object.keys(pkg.dependencies || {}).length !== 0) {
-    fail(`Expected zero runtime dependencies, got: ${Object.keys(pkg.dependencies).join(', ')}`);
+  for (const depField of ['dependencies', 'optionalDependencies', 'bundledDependencies', 'bundleDependencies', 'peerDependencies']) {
+    const val = pkg[depField];
+    if (val === true || (Array.isArray(val) && val.length > 0) || (val && typeof val === 'object' && Object.keys(val).length > 0)) {
+      fail(`Expected zero runtime ${depField}, got: ${JSON.stringify(val)}`);
+    }
   }
   if (!pkg.bin?.['prompt-cache-audit'] || !pkg.bin?.cacheaudit) fail('Missing bin.prompt-cache-audit or bin.cacheaudit entry');
   if (pkg.repository?.type !== 'git' || !/^git\+https:\/\/github\.com\/[^/]+\/(?:cacheaudit|prompt-cache-audit)\.git$/.test(String(pkg.repository?.url || ''))) {
@@ -106,9 +130,10 @@ function checkBrandFirewallAndSecrets() {
   for (const file of targets) {
     if (!existsSync(file)) continue;
     const text = readFileSync(file, 'utf8');
+    const norm = normalizeScanText(text);
     const rel = relative(REPO_ROOT, file);
     for (const { name, re } of patterns) {
-      if (re.test(text)) {
+      if (re.test(text) || re.test(norm)) {
         hits.push(`${rel} matched ${name}`);
       }
     }
@@ -116,7 +141,83 @@ function checkBrandFirewallAndSecrets() {
   if (hits.length > 0) {
     fail(`Brand-firewall / secret isolation failed:\n  - ${hits.join('\n  - ')}`);
   }
+  const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
+  if (!/offline-first/i.test(readme) || !/ZERO unsolicited telemetry/i.test(readme) || !/--base-url/.test(readme)) {
+    fail('README.md must state honest network boundary (offline-first, ZERO unsolicited telemetry, --probe --base-url)');
+  }
   return targets.length;
+}
+
+async function checkPricingInvariants() {
+  const {
+    calculateTurnEconomics,
+    detectContextCliff,
+    inferProviderFromModel,
+    lookupModelPricing,
+    VERTEX_PRIORITY_MULTIPLIER,
+  } = await import('../src/pricing.mjs');
+
+  const sonnet45 = lookupModelPricing('claude-sonnet-4-5');
+  if (sonnet45.cacheWrite5mMultiplier !== 1.25 || sonnet45.cacheWrite1hMultiplier !== 2.0 || sonnet45.cacheReadMultiplier !== 0.1) {
+    fail(`Anthropic base cache multipliers invalid: ${JSON.stringify(sonnet45)}`);
+  }
+  if (detectContextCliff({ model: 'claude-sonnet-4-5', uncachedInputTokens: 200_000 }) !== null) {
+    fail('claude-sonnet-4-5 must not trigger >200k cliff at exactly 200,000 tokens');
+  }
+  const c200 = detectContextCliff({ model: 'claude-sonnet-4-5', uncachedInputTokens: 200_001, outputTokens: 1000 });
+  if (!c200 || c200.code !== 'CLAUDE_200K_2X_CLIFF' || c200.inputMultiplier !== 2 || c200.outputMultiplier !== 1.5) {
+    fail(`claude-sonnet-4-5 >200k cliff invariant failed: ${JSON.stringify(c200)}`);
+  }
+  if (detectContextCliff({ model: 'claude-haiku-5.5', uncachedInputTokens: 100_000 }) !== null) {
+    fail('claude-haiku-5.5 must not trigger >100k cliff at 100,000 tokens');
+  }
+  const h55 = detectContextCliff({ model: 'claude-haiku-5.5', uncachedInputTokens: 100_001, outputTokens: 1000 });
+  if (!h55 || h55.code !== 'HAIKU_100K_5X_CLIFF' || h55.inputMultiplier !== 5 || h55.outputMultiplier !== 5) {
+    fail(`claude-haiku-5.5 >100k cliff invariant failed: ${JSON.stringify(h55)}`);
+  }
+  const vp = calculateTurnEconomics({
+    model: 'vertex/claude-sonnet-5-5',
+    serviceTier: 'priority',
+    uncachedInputTokens: 100_000,
+    cacheWrite5mTokens: 100_000,
+    cacheWrite1hTokens: 100_000,
+    cacheReadTokens: 100_000,
+    outputTokens: 10_000,
+  });
+  if (VERTEX_PRIORITY_MULTIPLIER !== 1.8 || vp.serviceTierMultiplier !== 1.8 || vp.pricingTier !== 'vertex_priority') {
+    fail(`Vertex Priority 1.8x invariant failed: ${JSON.stringify(vp)}`);
+  }
+  const directGemPrio = calculateTurnEconomics({
+    model: 'gemini-3.1-pro',
+    serviceTier: 'priority',
+    uncachedInputTokens: 100_000,
+  });
+  if (directGemPrio.serviceTierMultiplier !== 1 || directGemPrio.pricingTier !== 'standard') {
+    fail(`Direct Gemini priority must not apply Vertex 1.8x: ${JSON.stringify(directGemPrio)}`);
+  }
+  const vertexGemPrio = calculateTurnEconomics({
+    model: 'vertex/gemini-3.1-pro',
+    serviceTier: 'priority',
+    uncachedInputTokens: 100_000,
+  });
+  if (vertexGemPrio.serviceTierMultiplier !== 1.8 || vertexGemPrio.pricingTier !== 'vertex_priority') {
+    fail(`Vertex Gemini priority must apply 1.8x: ${JSON.stringify(vertexGemPrio)}`);
+  }
+  const fastLegacy = calculateTurnEconomics({
+    model: 'claude-sonnet-5-5',
+    fastMode: true,
+    uncachedInputTokens: 100_000,
+  });
+  if (fastLegacy.serviceTierMultiplier !== 1) {
+    fail(`Legacy fastMode must not apply 2x multiplier: got ${fastLegacy.serviceTierMultiplier}`);
+  }
+  if (inferProviderFromModel('gemini-9-unknown') !== 'gemini' || lookupModelPricing('gemini-9-unknown').provider !== 'gemini') {
+    fail('Unknown gemini-* model must fall back to gemini provider, never openai');
+  }
+  const badTok = calculateTurnEconomics({ model: 'claude-sonnet-4-5', uncachedInputTokens: '200001' });
+  if (badTok.valid !== false || badTok.cliff !== null) {
+    fail('Malformed string token count must fail closed without bypassing cliff');
+  }
 }
 
 function runUnitTests() {
@@ -184,8 +285,11 @@ function checkTarballAndIsolatedCli(pkg) {
       cwd: workDir,
       encoding: 'utf8',
     });
-    for (const flag of ['--probe', '--analyze', '--compare', '--share-card', '--verify-receipt']) {
+    for (const flag of ['--probe', '--analyze', '--compare', '--share-card', '--verify-receipt', '--stream', '--no-stream']) {
       if (!helpOut.includes(flag)) fail(`--help output missing ${flag}`);
+    }
+    if (!/offline-first/i.test(helpOut) || !/ZERO unsolicited telemetry/i.test(helpOut) || !/--base-url/.test(helpOut)) {
+      fail('--help output missing honest network boundary statement');
     }
 
     const analyzeOut = execFileSync(
@@ -269,11 +373,59 @@ function checkTarballAndIsolatedCli(pkg) {
 }
 
 const skipTests = process.argv.includes('--skip-tests');
+const checkGitRelease = process.argv.includes('--check-git-release');
+if (skipTests) {
+  fail('--skip-tests is disallowed for release preflight; full test suite must execute before PREFLIGHT_PASS');
+}
+
+function checkGitReleaseReadiness(pkg) {
+  const remoteArg = process.argv.find((a) => a.startsWith('--remote='));
+  const remoteName = remoteArg ? remoteArg.slice('--remote='.length) : 'origin';
+  const sinceArg = process.argv.find((a) => a.startsWith('--since='));
+  const revRange = sinceArg ? `${sinceArg.slice('--since='.length)}..HEAD` : 'HEAD';
+  const remoteUrl = execFileSync('git', ['remote', 'get-url', remoteName], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  }).trim();
+  const repoSlugMatch = (u) => {
+    const m = String(u || '').match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/i);
+    return m ? m[1].toLowerCase() : null;
+  };
+  const remoteSlug = repoSlugMatch(remoteUrl);
+  const pkgSlug = repoSlugMatch(pkg.repository?.url);
+  if (!remoteSlug || !pkgSlug || remoteSlug !== pkgSlug) {
+    fail(
+      `Git remote "${remoteName}" slug (${remoteSlug || remoteUrl}) does not match package.json repository.url (${pkgSlug || pkg.repository?.url}); npm OIDC --provenance will fail`
+    );
+  }
+  const logOut = execFileSync(
+    'git',
+    ['log', revRange, '--format=%H %an <%ae> %s'],
+    { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }
+  );
+  const hits = [];
+  for (const line of logOut.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const norm = normalizeScanText(line);
+    for (const rule of FORBIDDEN_PATTERNS) {
+      if (rule.re.test(norm)) {
+        hits.push(`${line.slice(0, 12)}:${rule.name}`);
+      }
+    }
+  }
+  if (hits.length > 0) {
+    fail(
+      `Git history air-gap leak detected in ${revRange} (${hits.length} commit/rule matches, e.g. ${hits.slice(0, 5).join(', ')}); scrub history into clean release commit before tagging`
+    );
+  }
+  return { remoteName, remoteSlug, revRange, historyScanned: true };
+}
+
 const pkg = checkPackageMetadata();
 const scannedCount = checkBrandFirewallAndSecrets();
-if (!skipTests) {
-  runUnitTests();
-}
+const gitRelease = checkGitRelease ? checkGitReleaseReadiness(pkg) : null;
+await checkPricingInvariants();
+runUnitTests();
 const tarballSummary = checkTarballAndIsolatedCli(pkg);
 
 console.log(
@@ -282,8 +434,11 @@ console.log(
       status: 'PREFLIGHT_PASS',
       package: `${pkg.name}@${pkg.version}`,
       zeroDependencies: true,
+      networkBoundary: 'offline-first; ZERO unsolicited telemetry (--probe hits only user-specified --base-url)',
+      pricingInvariantsVerified: true,
       scannedFiles: scannedCount,
-      testsExecuted: !skipTests,
+      gitReleaseVerified: Boolean(gitRelease),
+      testsExecuted: true,
       tarball: tarballSummary,
     },
     null,

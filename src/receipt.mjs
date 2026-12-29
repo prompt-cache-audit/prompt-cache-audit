@@ -9,7 +9,6 @@ import {
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { sanitizeText } from './redact.mjs';
 
-// RFC 8410 ASN.1 DER prefixes for raw 32-byte Ed25519 private (PKCS#8) and public (SPKI) keys.
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const PRIVATE_PEM_PATTERN = /BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY/i;
@@ -17,6 +16,29 @@ const MAX_CANONICAL_DEPTH = 64;
 const MAX_RECEIPT_FILE_BYTES = 1024 * 1024;
 const MAX_PUBKEY_FILE_BYTES = 256 * 1024;
 const DEFAULT_MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const VERIFIED_RECEIPT_RESULTS = new WeakSet();
+
+export function markVerifiedReceiptResult(result) {
+  if (
+    result &&
+    typeof result === 'object' &&
+    result.verified === true &&
+    result.status === 'verified'
+  ) {
+    VERIFIED_RECEIPT_RESULTS.add(result);
+  }
+  return result;
+}
+
+export function isVerifiedReceiptResult(result) {
+  return Boolean(
+    result &&
+      typeof result === 'object' &&
+      result.verified === true &&
+      result.status === 'verified' &&
+      VERIFIED_RECEIPT_RESULTS.has(result)
+  );
+}
 
 function rejectIfPrivateKeyPem(text) {
   if (PRIVATE_PEM_PATTERN.test(text)) {
@@ -64,10 +86,6 @@ function sortForJson(value, depth = 0) {
   return value;
 }
 
-/**
- * Deterministic JSON serialization (recursively sorted object keys, omitting undefined)
- * so Ed25519 signatures verify identically across runtimes.
- */
 export function canonicalJson(value) {
   return JSON.stringify(sortForJson(value));
 }
@@ -156,7 +174,6 @@ function parsePublicKeyObject(obj, keyIdHint, finalizeOpts, depth = 0) {
     throw new Error('Invalid Ed25519 public key descriptor');
   }
 
-  // JWK OKP Ed25519
   if (obj.kty === 'OKP') {
     if (obj.crv !== 'Ed25519' || typeof obj.x !== 'string') {
       throw new Error('JWK must use kty="OKP", crv="Ed25519", and a valid "x" coordinate');
@@ -172,7 +189,6 @@ function parsePublicKeyObject(obj, keyIdHint, finalizeOpts, depth = 0) {
     return finalizePublicKeyObject(createPublicKey({ key: der, format: 'der', type: 'spki' }), finalizeOpts);
   }
 
-  // Gateway key descriptor fields
   const subOpts = { keyId: keyIdHint, includePem: finalizeOpts?.includePem, _depth: depth + 1 };
   if (typeof obj.publicKeySpkiPem === 'string' && obj.publicKeySpkiPem.trim()) {
     return parseEd25519PublicKey(obj.publicKeySpkiPem, subOpts);
@@ -196,7 +212,6 @@ function parsePublicKeyObject(obj, keyIdHint, finalizeOpts, depth = 0) {
     return parsePublicKeyObject(obj.receipt, keyIdHint, finalizeOpts, depth + 1);
   }
 
-  // JWKS / multi-key set
   if (Array.isArray(obj.keys)) {
     const candidates = [];
     for (const entry of obj.keys) {
@@ -208,7 +223,6 @@ function parsePublicKeyObject(obj, keyIdHint, finalizeOpts, depth = 0) {
             : null;
         candidates.push({ parsed, explicitId });
       } catch {
-        // Ignore non-Ed25519 keys in mixed JWKS sets.
       }
     }
     if (candidates.length === 0) {
@@ -232,10 +246,6 @@ function parsePublicKeyObject(obj, keyIdHint, finalizeOpts, depth = 0) {
   );
 }
 
-/**
- * Parse a trusted Ed25519 public key from KeyObject, SPKI PEM, 64-hex raw key,
- * 32-byte base64url/base64 raw key, JWK, or gateway well-known key descriptor JSON.
- */
 export function parseEd25519PublicKey(input, options = {}) {
   const depth = typeof options._depth === 'number' ? options._depth : 0;
   if (depth > 16) {
@@ -290,9 +300,6 @@ export function parseEd25519PublicKey(input, options = {}) {
   );
 }
 
-/**
- * Compute the canonical 16-char lowercase hex keyId (first 64 bits of SHA-256 of the raw 32-byte public key).
- */
 export function computeEd25519KeyId(publicKeyInput) {
   return parseEd25519PublicKey(publicKeyInput).keyId;
 }
@@ -329,10 +336,6 @@ function parseEd25519PrivateKey(input) {
   throw new Error('Invalid Ed25519 private key: expected KeyObject, 32-byte seed, 64-hex seed, or PKCS#8 PEM');
 }
 
-/**
- * Create a canonical Ed25519 signed receipt compatible with offline verification.
- * Useful for gateways, integrations, and deterministic unit testing.
- */
 export function signReceipt(payload, privateKeyInput, options = {}) {
   if (!isPlainObject(payload)) {
     throw new Error('Receipt payload must be a plain JSON object');
@@ -417,10 +420,6 @@ function makeFailure(reason, summary, extra = {}) {
   };
 }
 
-/**
- * Offline Ed25519 receipt verification using pure Node built-in node:crypto.
- * Never makes network calls and never auto-trusts a public key embedded inside an untrusted receipt.
- */
 export function verifyReceipt(receipt, publicKeyInput, options = {}) {
   const secrets =
     options.secrets && (options.secrets.__secretPlan === true || Array.isArray(options.secrets))
@@ -493,7 +492,6 @@ export function verifyReceipt(receipt, publicKeyInput, options = {}) {
     }
   }
 
-  // Enforce strict keyId binding whenever keyId is present in envelope, payload, or options.
   if (receipt.keyId !== undefined) {
     if (typeof receipt.keyId !== 'string' || receipt.keyId !== parsedKey.keyId) {
       return makeFailure(
@@ -580,8 +578,6 @@ export function verifyReceipt(receipt, publicKeyInput, options = {}) {
     );
   }
 
-  // Optional cross-binding against an audit report when the receipt explicitly asserts matching fields.
-  // Fail closed if the receipt asserts a field and the report omits it or presents a mismatched value.
   const report = isPlainObject(options.report) ? options.report : null;
   if (report) {
     if (typeof receipt.payload.mode === 'string' && receipt.payload.mode.trim()) {
@@ -629,7 +625,6 @@ export function verifyReceipt(receipt, publicKeyInput, options = {}) {
     }
   }
 
-  // Optional max-age freshness check (also rejects future-dated timestamps beyond clock skew).
   if (typeof options.maxAgeMs === 'number' && Number.isFinite(options.maxAgeMs) && options.maxAgeMs > 0) {
     const nowMs =
       typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
@@ -658,7 +653,7 @@ export function verifyReceipt(receipt, publicKeyInput, options = {}) {
     }
   }
 
-  return {
+  return markVerifiedReceiptResult({
     verified: true,
     status: 'verified',
     alg: 'Ed25519',
@@ -670,19 +665,13 @@ export function verifyReceipt(receipt, publicKeyInput, options = {}) {
     issuer: meta.issuer,
     reason: null,
     summary: `Ed25519 signature verified offline against key ${parsedKey.keyId}.`,
-  };
+  });
 }
 
-/**
- * Boolean convenience wrapper for verifyReceipt().
- */
 export function verifySignedReceipt(receipt, publicKeyInput, options = {}) {
   return verifyReceipt(receipt, publicKeyInput, options).verified;
 }
 
-/**
- * Load a signed receipt object from a JSON file path or raw JSON string.
- */
 export function loadReceiptFromFileOrJson(input) {
   if (isPlainObject(input)) {
     return isPlainObject(input.receipt) && !input.signature ? input.receipt : input;
@@ -725,9 +714,6 @@ export function loadReceiptFromFileOrJson(input) {
   return parsed;
 }
 
-/**
- * Load a trusted Ed25519 public key from a file path (.pem, .json, .hex) or inline string.
- */
 export function loadPublicKeyFromFileOrString(input) {
   if (input instanceof KeyObject || isPlainObject(input) || Buffer.isBuffer(input) || input instanceof Uint8Array) {
     return input;
@@ -760,11 +746,9 @@ export function loadPublicKeyFromFileOrString(input) {
     return fileContent;
   }
 
-  // Standard Base64 (44 chars with trailing '=') legitimately contains '/' in ~49% of 32-byte keys.
   if (decodeStrictBase64(trimmed, 32)) {
     return trimmed;
   }
-  // Base64url (43 chars, no '/') is accepted when it contains no path separators.
   if (!trimmed.includes('/') && !trimmed.includes('\\') && decodeStrictBase64Url(trimmed, 32)) {
     return trimmed;
   }

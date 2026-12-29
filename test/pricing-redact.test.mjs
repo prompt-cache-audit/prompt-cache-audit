@@ -347,8 +347,26 @@ test('pricing: supports custom model pricing overrides and accurate turn economi
 });
 
 test('pricing: Anthropic cache write surcharge reduces net savings accurately', () => {
-  const econ = calculateTurnEconomics({
-    model: 'claude-sonnet-4-5', // $3/M input, 0.1x read, 1.25x 5m write, 2.0x 1h write
+  // Claude Sonnet 4.5 <=200k base tier ($3/M input, 0.1x read, 1.25x 5m write, 2.0x 1h write)
+  const econBase = calculateTurnEconomics({
+    model: 'claude-sonnet-4-5',
+    provider: 'anthropic',
+    uncachedInputTokens: 0,
+    cacheReadTokens: 100_000,
+    cacheWrite5mTokens: 80_000,
+    cacheWrite1hTokens: 20_000,
+    outputTokens: 0,
+  });
+  assert.equal(econBase.cliff, null);
+  assert.equal(econBase.inputCliffMultiplier, 1);
+  assert.ok(Math.abs(econBase.actualInputCostUsd - 0.45) < 1e-9);
+  assert.ok(Math.abs(econBase.grossCacheReadSavingsUsd - 0.27) < 1e-9);
+  assert.ok(Math.abs(econBase.cacheWriteSurchargeUsd - 0.12) < 1e-9);
+  assert.ok(Math.abs(econBase.netSavingsUsd - 0.15) < 1e-9);
+
+  // Claude Sonnet 4.5 >200k applies CLAUDE_200K_2X_CLIFF (2x input/read/write, 1.5x output)
+  const econCliff = calculateTurnEconomics({
+    model: 'claude-sonnet-4-5',
     provider: 'anthropic',
     uncachedInputTokens: 0,
     cacheReadTokens: 500_000,
@@ -356,12 +374,25 @@ test('pricing: Anthropic cache write surcharge reduces net savings accurately', 
     cacheWrite1hTokens: 100_000,
     outputTokens: 0,
   });
+  assert.equal(econCliff.cliff?.code, 'CLAUDE_200K_2X_CLIFF');
+  assert.equal(econCliff.inputCliffMultiplier, 2);
+  assert.equal(econCliff.outputCliffMultiplier, 1.5);
+  assert.ok(Math.abs(econCliff.actualInputCostUsd - 4.5) < 1e-9);
+  assert.ok(Math.abs(econCliff.grossCacheReadSavingsUsd - 2.7) < 1e-9);
+  assert.ok(Math.abs(econCliff.cacheWriteSurchargeUsd - 1.2) < 1e-9);
+  assert.ok(Math.abs(econCliff.netSavingsUsd - 1.5) < 1e-9);
 
-  // No-cache: 1.0M * $3 = $3.00
-  // Actual: 0.5M * $0.30 ($0.15) + 0.4M * $3.75 ($1.50) + 0.1M * $6.00 ($0.60) = $2.25
-  // Gross read savings: 0.5M * $2.70 = $1.35
-  // Write surcharge: 0.4M * $0.75 ($0.30) + 0.1M * $3.00 ($0.30) = $0.60
-  // Net savings: $1.35 - $0.60 = $0.75
+  // Claude Sonnet 4.6+ stays flat through 1M (no >200k cliff)
+  const econ = calculateTurnEconomics({
+    model: 'claude-sonnet-4-6',
+    provider: 'anthropic',
+    uncachedInputTokens: 0,
+    cacheReadTokens: 500_000,
+    cacheWrite5mTokens: 400_000,
+    cacheWrite1hTokens: 100_000,
+    outputTokens: 0,
+  });
+  assert.equal(econ.cliff, null);
   assert.ok(Math.abs(econ.actualInputCostUsd - 2.25) < 1e-9);
   assert.ok(Math.abs(econ.grossCacheReadSavingsUsd - 1.35) < 1e-9);
   assert.ok(Math.abs(econ.cacheWriteSurchargeUsd - 0.6) < 1e-9);
@@ -380,17 +411,20 @@ test('pricing: Anthropic cache write surcharge reduces net savings accurately', 
   assert.ok(Math.abs(fableEcon.outputCostUsd - 4.0) < 1e-9);
   assert.ok(Math.abs(fableEcon.maxTheoreticalCacheDiscount - 0.975) < 1e-9);
 
-  // Dec 2026 GPT-6.1 Sol ($2/$10, 0.05x cache read = $0.10/M, 95% max discount)
+  // Dec 2026 GPT-6.1 Sol ($2/$10 base, 0.05x read; >272k applies GPT6_272K_2X_CLIFF: 2x input/read, 1.5x output)
   const solEcon = calculateTurnEconomics({
     model: 'gpt-6.1-sol',
     uncachedInputTokens: 0,
     cacheReadTokens: 1_000_000,
     outputTokens: 100_000,
   });
-  assert.ok(Math.abs(solEcon.actualInputCostUsd - 0.1) < 1e-9);
-  assert.ok(Math.abs(solEcon.noCacheInputCostUsd - 2.0) < 1e-9);
-  assert.ok(Math.abs(solEcon.netSavingsUsd - 1.9) < 1e-9);
-  assert.ok(Math.abs(solEcon.outputCostUsd - 1.0) < 1e-9);
+  assert.equal(solEcon.inputCliffMultiplier, 2);
+  assert.equal(solEcon.outputCliffMultiplier, 1.5);
+  assert.equal(solEcon.cliff?.code, 'GPT6_272K_2X_CLIFF');
+  assert.ok(Math.abs(solEcon.actualInputCostUsd - 0.2) < 1e-9);
+  assert.ok(Math.abs(solEcon.noCacheInputCostUsd - 4.0) < 1e-9);
+  assert.ok(Math.abs(solEcon.netSavingsUsd - 3.8) < 1e-9);
+  assert.ok(Math.abs(solEcon.outputCostUsd - 1.5) < 1e-9);
   assert.ok(Math.abs(solEcon.maxTheoreticalCacheDiscount - 0.95) < 1e-9);
 });
 

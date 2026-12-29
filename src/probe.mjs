@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { calculateTurnEconomics, inferProviderFromModel } from './pricing.mjs';
+import {
+  calculateTurnEconomics,
+  inferProviderFromModel,
+  isGpt62OrNewer,
+  normalizeProviderUsage,
+} from './pricing.mjs';
 import { fingerprintSecret, sanitizeText, sanitizeUrl, validateEndpointUrl } from './redact.mjs';
 
 const DEFAULT_BASE_URLS = {
@@ -24,15 +29,9 @@ const TOPIC_VOCABULARY = [
   ['router', 'affinity', 'locality', 'failover', 'circuit-breaker', 'quorum'],
 ];
 
-/**
- * Generate a deterministic, non-repetitive fixed prefix tailored to cross
- * prompt-cache minimum token thresholds (1,024 / 2,048 tokens) while keeping
- * probe cost tiny.
- */
 export function buildFixedPrefix({ probeRunId, targetTokens = 2200 } = {}) {
   const runId = probeRunId || randomUUID();
   const safeTarget = Math.max(256, Math.min(32000, Math.floor(Number(targetTokens) || 2200)));
-  // Approximate ~40 tokens per structured clause; generate enough distinct clauses.
   const clausesNeeded = Math.max(12, Math.ceil(safeTarget / 38));
 
   const lines = [
@@ -71,7 +70,9 @@ export function resolveProvider({ provider, model, baseUrl } = {}) {
     if (lower.includes('openai') || /\/responses\/?$/.test(lower)) return 'openai';
   }
   if (typeof model === 'string' && model.trim()) {
-    return inferProviderFromModel(model, 'anthropic');
+    const inferred = inferProviderFromModel(model, 'anthropic');
+    if (inferred === 'anthropic' || inferred === 'openai') return inferred;
+    throw new Error(`Unsupported probe provider "${inferred}" for model "${model}"; pass --provider anthropic or openai`);
   }
   return 'anthropic';
 }
@@ -100,12 +101,6 @@ export function resolveEndpointUrl(provider, baseUrl) {
   }
 
   return parsed.toString();
-}
-
-function toNonNegInt(val) {
-  if (typeof val === 'boolean' || val === null || val === undefined) return 0;
-  const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 1e15) : 0;
 }
 
 function toNonNegFloat(val) {
@@ -152,7 +147,6 @@ function extractSignedReceipt(headerMap, bodyObj) {
         : JSON.parse(Buffer.from(trimmed, 'base64url').toString('utf8'));
       if (isReceiptCandidate(parsed)) return parsed;
     } catch {
-      // Ignore malformed optional receipt headers.
     }
   }
 
@@ -191,58 +185,6 @@ function extractBilledCost(headerMap, bodyObj, explicitBilledCost) {
   return null;
 }
 
-function normalizeAnthropicUsage(rawUsage = {}) {
-  const safe = rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage) ? rawUsage : {};
-  const uncachedInputTokens = toNonNegInt(safe.input_tokens);
-  const cacheReadTokens = toNonNegInt(safe.cache_read_input_tokens);
-  const rawCacheWrite = toNonNegInt(safe.cache_creation_input_tokens);
-  const eph5m = toNonNegInt(safe.cache_creation?.ephemeral_5m_input_tokens);
-  const eph1h = toNonNegInt(safe.cache_creation?.ephemeral_1h_input_tokens);
-  let cacheWrite5mTokens = 0;
-  let cacheWrite1hTokens = 0;
-  if (eph5m + eph1h > 0) {
-    cacheWrite5mTokens = eph5m;
-    cacheWrite1hTokens = eph1h;
-  } else {
-    cacheWrite5mTokens = rawCacheWrite;
-  }
-  const outputTokens = toNonNegInt(safe.output_tokens);
-  const totalInputTokens =
-    uncachedInputTokens + cacheReadTokens + cacheWrite5mTokens + cacheWrite1hTokens;
-  return {
-    uncachedInputTokens,
-    cacheReadTokens,
-    cacheWrite5mTokens,
-    cacheWrite1hTokens,
-    outputTokens,
-    totalInputTokens,
-  };
-}
-
-function normalizeOpenAIUsage(rawUsage = {}) {
-  const safe = rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage) ? rawUsage : {};
-  const rawInput = toNonNegInt(safe.input_tokens ?? safe.prompt_tokens);
-  const rawCached = toNonNegInt(
-    safe.input_tokens_details?.cached_tokens ??
-      safe.input_token_details?.cached_tokens ??
-      safe.prompt_tokens_details?.cached_tokens ??
-      safe.cached_input_tokens ??
-      safe.cached_tokens
-  );
-  const totalInputTokens = Math.max(rawInput, rawCached);
-  const cacheReadTokens = Math.min(totalInputTokens, rawCached);
-  const uncachedInputTokens = Math.max(0, totalInputTokens - cacheReadTokens);
-  const outputTokens = toNonNegInt(safe.output_tokens ?? safe.completion_tokens);
-  return {
-    uncachedInputTokens,
-    cacheReadTokens,
-    cacheWrite5mTokens: 0,
-    cacheWrite1hTokens: 0,
-    outputTokens,
-    totalInputTokens,
-  };
-}
-
 function parseSseFrames(buffer, { flush = false } = {}) {
   const normalized = flush
     ? buffer.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
@@ -278,10 +220,20 @@ function mergeMonotonicUsage(target, incoming, depth = 0) {
     return target;
   }
   for (const [k, v] of Object.entries(incoming)) {
-    if (FORBIDDEN_MERGE_KEYS.has(k) || v === undefined || v === null) continue;
-    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
-      const prev = Object.hasOwn(target, k) ? Number(target[k]) : NaN;
-      target[k] = Number.isFinite(prev) ? Math.max(prev, v) : v;
+    if (FORBIDDEN_MERGE_KEYS.has(k) || v === undefined) continue;
+    if (v === null) {
+      if (!Object.hasOwn(target, k)) target[k] = null;
+      continue;
+    }
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && Number.isInteger(v)) {
+      const prev = Object.hasOwn(target, k) ? target[k] : undefined;
+      if (typeof prev === 'number' && Number.isInteger(prev) && prev >= 0) {
+        target[k] = Math.max(prev, v);
+      } else if (prev === undefined || prev === null) {
+        target[k] = v;
+      }
+    } else if (typeof v === 'number' || typeof v === 'boolean') {
+      target[k] = v;
     } else if (v && typeof v === 'object' && !Array.isArray(v)) {
       const existing = Object.hasOwn(target, k) ? target[k] : null;
       const prevObj =
@@ -366,10 +318,39 @@ async function consumeStreamBody(body, provider, startMs, now, secrets, signal) 
   let responseId = null;
   let mergedUsage = {};
   let billedCostFromStream = null;
+  let sawContentEvent = false;
+  let sawMessageStart = false;
+  let sawMessageStop = false;
+  let sawResponsesEvent = false;
+  let sawResponsesCompleted = false;
+  let sawIncomplete = false;
+  let sawDoneSentinel = false;
+  let stopReason = null;
+  const seenUsageFrames = new Set();
+  const recordUsage = (id, tag, usageObj) => {
+    if (!usageObj || typeof usageObj !== 'object' || Array.isArray(usageObj)) return;
+    let fp = '';
+    try { fp = JSON.stringify(usageObj); } catch { fp = ''; }
+    const key = `${id || responseId || ''}\0${tag}\0${fp}`;
+    if (fp && seenUsageFrames.has(key)) return;
+    if (fp && seenUsageFrames.size < 1024) seenUsageFrames.add(key);
+    mergeMonotonicUsage(mergedUsage, usageObj);
+  };
 
   const processFrame = (frame) => {
     frameCount += 1;
-    if (!frame.data || frame.data === '[DONE]') return;
+    if (!frame.data) return;
+    if (frame.data === '[DONE]') {
+      sawDoneSentinel = true;
+      return;
+    }
+    if (
+      provider !== 'anthropic' &&
+      typeof frame.event === 'string' &&
+      frame.event.startsWith('response.')
+    ) {
+      sawResponsesEvent = true;
+    }
     let payload;
     try {
       payload = JSON.parse(frame.data);
@@ -382,6 +363,13 @@ async function consumeStreamBody(body, provider, startMs, now, secrets, signal) 
     }
 
     const evtType = payload.type || frame.event || '';
+    if (
+      provider !== 'anthropic' &&
+      typeof evtType === 'string' &&
+      evtType.startsWith('response.')
+    ) {
+      sawResponsesEvent = true;
+    }
     const tNow = now();
     if (firstAnyEventMs === null) {
       firstAnyEventMs = tNow;
@@ -399,15 +387,22 @@ async function consumeStreamBody(body, provider, startMs, now, secrets, signal) 
 
     if (provider === 'anthropic') {
       if (evtType === 'message_start' && payload.message) {
+        sawMessageStart = true;
         responseModel = payload.message.model || responseModel;
         responseId = payload.message.id || responseId;
         if (payload.message.usage) {
-          mergeMonotonicUsage(mergedUsage, payload.message.usage);
+          recordUsage(payload.message.id, 'message_start', payload.message.usage);
         }
       } else if (evtType === 'content_block_delta' || evtType === 'content_block_start') {
+        sawContentEvent = true;
         if (firstDeltaMs === null) firstDeltaMs = tNow;
-      } else if (evtType === 'message_delta' && payload.usage) {
-        mergeMonotonicUsage(mergedUsage, payload.usage);
+      } else if (evtType === 'message_delta') {
+        if (payload.delta?.stop_reason) stopReason = String(payload.delta.stop_reason);
+        if (payload.usage) {
+          recordUsage(payload.message?.id || payload.id, 'message_delta', payload.usage);
+        }
+      } else if (evtType === 'message_stop') {
+        sawMessageStop = true;
       }
       const streamCost = extractBilledCost(new Map(), payload, null);
       if (streamCost !== null) billedCostFromStream = streamCost;
@@ -418,6 +413,7 @@ async function consumeStreamBody(body, provider, startMs, now, secrets, signal) 
         evtType === 'response.content_part.added' ||
         evtType === 'response.output_item.added'
       ) {
+        sawContentEvent = true;
         if (firstDeltaMs === null) firstDeltaMs = tNow;
       } else if (
         evtType === 'response.completed' ||
@@ -427,12 +423,24 @@ async function consumeStreamBody(body, provider, startMs, now, secrets, signal) 
         const resp = payload.response || payload;
         responseModel = resp.model || responseModel;
         responseId = resp.id || responseId;
+        if (evtType === 'response.incomplete' || resp.status === 'incomplete') {
+          sawIncomplete = true;
+          stopReason = resp.incomplete_details?.reason || 'incomplete';
+        } else {
+          sawResponsesCompleted = true;
+          if (resp.status) stopReason = String(resp.status);
+        }
         if (resp.usage) {
-          mergeMonotonicUsage(mergedUsage, resp.usage);
+          recordUsage(resp.id, evtType, resp.usage);
         }
       } else if (evtType === 'response.created' && payload.response) {
+        sawMessageStart = true;
         responseModel = payload.response.model || responseModel;
         responseId = payload.response.id || responseId;
+      } else if (!sawResponsesEvent && payload.usage && typeof payload.usage === 'object' && !Array.isArray(payload.usage)) {
+        responseModel = payload.model || responseModel;
+        responseId = payload.id || responseId;
+        recordUsage(payload.id, 'chat_usage', payload.usage);
       }
       const streamCost = extractBilledCost(new Map(), payload, null);
       if (streamCost !== null) billedCostFromStream = streamCost;
@@ -493,7 +501,6 @@ async function consumeStreamBody(body, provider, startMs, now, secrets, signal) 
     }
   }
 
-  // Detect fake HTTP 200 SSE responses that actually returned a raw JSON error payload
   if (frameCount === 0 && rawPrefix.trimStart().startsWith('{')) {
     try {
       const rawJson = JSON.parse(rawPrefix.trim());
@@ -511,10 +518,18 @@ async function consumeStreamBody(body, provider, startMs, now, secrets, signal) 
   const endMs = now();
   const ttftMs = Math.max(0, (firstDeltaMs ?? firstAnyEventMs ?? endMs) - startMs);
   const totalLatencyMs = Math.max(0, endMs - startMs);
-  const usage =
-    provider === 'anthropic'
-      ? normalizeAnthropicUsage(mergedUsage)
-      : normalizeOpenAIUsage(mergedUsage);
+  const usage = normalizeProviderUsage(provider, mergedUsage);
+
+  const streamCompleted = Boolean(
+    !sawIncomplete &&
+      (provider === 'anthropic'
+        ? sawMessageStop
+        : sawResponsesCompleted || (!sawResponsesEvent && sawDoneSentinel))
+  );
+  const streamTruncated = Boolean(
+    sawIncomplete ||
+      ((sawMessageStart || sawContentEvent || sawResponsesEvent) && !streamCompleted)
+  );
 
   return {
     streamed: true,
@@ -524,6 +539,9 @@ async function consumeStreamBody(body, provider, startMs, now, secrets, signal) 
     ttftMs,
     totalLatencyMs,
     billedCostFromStream,
+    streamCompleted,
+    streamTruncated,
+    stopReason,
   };
 }
 
@@ -554,6 +572,19 @@ function buildRequestForTurn({ provider, model, prefix, turn, stream, probeRunId
     };
   }
 
+  if (isGpt62OrNewer(model)) {
+    return {
+      model,
+      max_output_tokens: 32,
+      store: false,
+      stream,
+      prompt_cache_key: `cacheaudit-${probeRunId}`,
+      input: [
+        { role: 'developer', content: prefix },
+        { role: 'user', content: userDirective },
+      ],
+    };
+  }
   return {
     model,
     max_output_tokens: 32,
@@ -569,7 +600,7 @@ function buildHeaders({ provider, apiKey, stream }) {
   const headers = {
     'content-type': 'application/json',
     accept: stream ? 'text/event-stream' : 'application/json',
-    'user-agent': 'cacheaudit/0.1.0',
+    'user-agent': 'cacheaudit/0.3.0',
   };
   if (provider === 'anthropic') {
     headers['anthropic-version'] = '2023-06-01';
@@ -586,6 +617,7 @@ async function defaultFetchTransport(request) {
     headers: request.headers,
     body: JSON.stringify(request.body),
     signal: request.signal,
+    redirect: 'error',
   });
 }
 
@@ -633,7 +665,9 @@ async function executeTurn({
     });
   } catch (err) {
     if (timer) clearTimeout(timer);
-    const msg = sanitizeText(err?.message || String(err), secrets);
+    const base = err?.message || String(err);
+    const cause = err?.cause?.message;
+    const msg = sanitizeText(cause ? `${base} (${cause})` : base, secrets);
     throw new Error(`Probe turn ${turn} transport error: ${msg}`);
   }
 
@@ -704,6 +738,10 @@ async function executeTurn({
         totalLatencyMs: rawResponse.totalLatencyMs ?? streamResult.totalLatencyMs,
         billedCostUsd,
         receipt,
+        streamCompleted: streamResult.streamCompleted,
+        streamTruncated: streamResult.streamTruncated,
+        stopReason: streamResult.stopReason,
+        sentTopLevelInstructions: Object.hasOwn(bodyPayload, 'instructions'),
       };
     }
 
@@ -749,11 +787,8 @@ async function executeTurn({
     const endMs = now();
     const totalLatencyMs = rawResponse.totalLatencyMs ?? Math.max(0, endMs - startMs);
     const ttftMs = rawResponse.ttftMs ?? totalLatencyMs;
-    const rawUsage = jsonBody.usage || jsonBody.response?.usage || {};
-    const usage =
-      provider === 'anthropic'
-        ? normalizeAnthropicUsage(rawUsage)
-        : normalizeOpenAIUsage(rawUsage);
+    const rawUsage = jsonBody.usage ?? jsonBody.response?.usage;
+    const usage = normalizeProviderUsage(provider, rawUsage);
 
     const billedCostUsd = extractBilledCost(
       headerMap,
@@ -761,6 +796,9 @@ async function executeTurn({
       rawResponse.billedCostUsd
     );
     const receipt = extractSignedReceipt(headerMap, jsonBody);
+    const jsonStatus = typeof jsonBody.status === 'string' ? jsonBody.status : jsonBody.response?.status;
+    const stopReason = typeof jsonBody.stop_reason === 'string' ? jsonBody.stop_reason : jsonStatus || null;
+    const streamTruncated = jsonStatus === 'incomplete';
 
     return {
       turn,
@@ -773,15 +811,16 @@ async function executeTurn({
       totalLatencyMs,
       billedCostUsd,
       receipt,
+      streamCompleted: !streamTruncated,
+      streamTruncated,
+      stopReason,
+      sentTopLevelInstructions: Object.hasOwn(bodyPayload, 'instructions'),
     };
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
-/**
- * Evaluate neutral pass / warn / skimming verdict from two-turn probe metrics.
- */
 export function evaluateProbeVerdict({
   provider,
   turn1,
@@ -822,7 +861,6 @@ export function evaluateProbeVerdict({
     turn2.billedCostUsd !== null &&
     turn2.billedCostUsd >= 0
   ) {
-    // Adjust Turn 1 billed cost to uncached-equivalent baseline when Turn 1 paid a write surcharge.
     const turn1Adjustment =
       turn1Econ.totalActualCostUsd > 0
         ? turn1Econ.totalNoCacheCostUsd / turn1Econ.totalActualCostUsd
@@ -845,15 +883,38 @@ export function evaluateProbeVerdict({
 
   const reasons = [];
   const notes = [];
+  const warnings = [];
+  const corruptTurn =
+    turn2.usage.billable === false
+      ? turn2.usage
+      : turn1.usage.billable === false
+        ? turn1.usage
+        : null;
 
   if (turn1.usage.cacheReadTokens > 0) {
     notes.push('turn1_already_warm');
+  }
+  const hasTopInst = Boolean(turn1.sentTopLevelInstructions || turn2.sentTopLevelInstructions);
+  const resolvedOrReqModel = turn2.responseModel || turn1.responseModel || '';
+  if (
+    provider !== 'anthropic' &&
+    hasTopInst &&
+    isGpt62OrNewer(resolvedOrReqModel) &&
+    (turn1.usage.uncachedInputTokens > 0 || turn2.usage.uncachedInputTokens > 0)
+  ) {
+    warnings.push('top_level_instructions_uncached');
   }
 
   let verdict = 'pass';
   let verdictSummary = 'Prompt-cache pass-through verified across two identical-prefix turns.';
 
-  if (turn2TotalInput >= minCacheableTokens && turn2CacheRead === 0) {
+  if (corruptTurn) {
+    verdict = 'skimming';
+    reasons.push(corruptTurn.status || 'corrupt_usage');
+    if (corruptTurn.corruptReason) reasons.push(corruptTurn.corruptReason);
+    verdictSummary =
+      'Invalid or inconsistent usage counters detected; failed closed with zero billing output.';
+  } else if (turn2TotalInput >= minCacheableTokens && turn2CacheRead === 0) {
     verdict = 'skimming';
     reasons.push('zero_cache_read_on_identical_prefix');
     if (provider === 'anthropic' && turn1CacheWrite > 0) {
@@ -920,6 +981,8 @@ export function evaluateProbeVerdict({
     verdictSummary,
     reasons,
     notes,
+    ...(warnings.length ? { warnings } : {}),
+    billable: !corruptTurn,
     metrics: {
       cachePassThroughRatio: round4(cachePassThroughRatio),
       prefixCoverageRatio: round4(prefixCoverageRatio),
@@ -940,23 +1003,15 @@ export function evaluateProbeVerdict({
   };
 }
 
-function round2(n) {
-  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
-}
+const roundScale = (n, scale) => {
+  if (!Number.isFinite(n) || Math.abs(n) > Math.floor(Number.MAX_SAFE_INTEGER / scale)) return 0;
+  const s = Math.round(n * scale);
+  return Number.isSafeInteger(s) ? (s === 0 ? 0 : s / scale) : 0;
+};
+const round2 = (n) => roundScale(n, 100);
+const round4 = (n) => roundScale(n, 1e4);
+const round6 = (n) => roundScale(n, 1e6);
 
-function round4(n) {
-  return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
-}
-
-function round6(n) {
-  return Number.isFinite(n) ? Math.round(n * 1_000_000) / 1_000_000 : 0;
-}
-
-/**
- * Run a two-turn fixed-prefix prompt-cache pass-through probe.
- * Supports Anthropic /v1/messages and OpenAI /v1/responses, with injectable
- * transport for 100% offline testing. Never prints or returns raw API keys.
- */
 export async function runProbe(options = {}) {
   const provider = resolveProvider({
     provider: options.provider,
@@ -1058,11 +1113,14 @@ export async function runProbe(options = {}) {
     endpoint: sanitizeUrl(endpointUrl, secrets),
     requestedModel: model,
     resolvedModel,
+    expectedPrefixChars: prefix.length,
     keyFingerprint: fingerprintSecret(apiKey),
     verdict: evaluation.verdict,
     verdictSummary: evaluation.verdictSummary,
     reasons: evaluation.reasons,
     notes: evaluation.notes,
+    ...(evaluation.warnings?.length ? { warnings: evaluation.warnings } : {}),
+    billable: evaluation.billable,
     metrics: {
       ...evaluation.metrics,
       totalProbeDurationMs,
@@ -1082,6 +1140,9 @@ export async function runProbe(options = {}) {
         ttftMs: round2(turn1.ttftMs),
         totalLatencyMs: round2(turn1.totalLatencyMs),
         billedCostUsd: turn1.billedCostUsd,
+        streamCompleted: Boolean(turn1.streamCompleted),
+        streamTruncated: Boolean(turn1.streamTruncated),
+        stopReason: turn1.stopReason ?? null,
         usage: turn1.usage,
       },
       turn2: {
@@ -1091,6 +1152,9 @@ export async function runProbe(options = {}) {
         ttftMs: round2(turn2.ttftMs),
         totalLatencyMs: round2(turn2.totalLatencyMs),
         billedCostUsd: turn2.billedCostUsd,
+        streamCompleted: Boolean(turn2.streamCompleted),
+        streamTruncated: Boolean(turn2.streamTruncated),
+        stopReason: turn2.stopReason ?? null,
         usage: turn2.usage,
       },
     },

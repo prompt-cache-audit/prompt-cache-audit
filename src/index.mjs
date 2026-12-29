@@ -1,4 +1,5 @@
 export { analyzeLogs } from './analyze.mjs';
+export { renderTrustBadge } from './badge.mjs';
 export { runCli } from './cli.mjs';
 export {
   compareProbes,
@@ -14,8 +15,10 @@ export {
   formatProbeReport,
   formatReceiptVerificationReport,
 } from './format.mjs';
+export { escapeHtml, renderLeaderboardHtml } from './leaderboard-html.mjs';
 export {
   calculateTurnEconomics,
+  detectContextCliff,
   inferProviderFromModel,
   lookupModelPricing,
 } from './pricing.mjs';
@@ -50,3 +53,17 @@ export {
   normalizeCardTheme,
   renderShareCard,
 } from './share-card.mjs';
+export {
+  ARCHETYPES,
+  classifyGatewayArchetype,
+  computePercentile,
+  computeTrustAssessment,
+  detectSilentDowngrade,
+  evaluateCompareGates,
+  GRADE_COLORS,
+  GRADE_RANK,
+  gradeFromScore,
+  normalizeGrade,
+  summarizeTrust,
+  TRUST_GRADES,
+} from './trust.mjs';

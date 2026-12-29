@@ -9,7 +9,7 @@ Zero-dependency Node.js CLI (`>=22`) for measuring LLM prompt-cache pass-through
 - **Local Usage Log Analyzer (`--analyze`)**: Scans local `~/.claude/projects/**/*.jsonl` and `~/.codex/` rollout logs offline to compute overall and warm-turn cache hit rates, estimated reference-pricing savings (accounting for Anthropic 5m/1h cache write surcharges), and warm-turn cache-miss bleed while isolating Claude Code subagent/sidechain timelines.
 - **Standalone SVG Share Cards (`--share-card`)**: Renders crisp 840×440 dark or light SVG audit cards with strict XML escaping, secret redaction, and zero external assets (no remote fonts, images, scripts, or `<foreignObject>`).
 - **Offline Ed25519 Receipt Verification (`--verify-receipt`)**: Cryptographically verifies canonical JSON receipts using built-in `node:crypto` Ed25519 without making network requests or trusting keys embedded inside untrusted receipts.
-- **Privacy & Secret Safety**: Runs 100% locally with zero runtime dependencies. API keys are redacted from error snippets and represented only as truncated SHA-256 fingerprints (`sha256:...`).
+- **Privacy & Secret Safety**: Offline-first with zero runtime dependencies and ZERO unsolicited telemetry — `--probe` sends requests ONLY to the user-specified `--base-url` endpoint (or official provider URL). API keys are redacted from reports and represented only as truncated SHA-256 fingerprints (`sha256:...`).
 
 ## Requirements
 
@@ -184,9 +184,43 @@ Pass `--pricing pricing.json` to override or add custom model pricing:
 }
 ```
 
-### 7. GitHub Actions CI Cache Regression Gate
+### 7. Reusable GitHub Action (`action.yml`) & CI Gates
 
-Copy [`examples/ci-cache-regression.yml`](examples/ci-cache-regression.yml) into `.github/workflows/cache-regression.yml` and set the repository secret `CACHE_AUDIT_API_KEY` (plus optional `CACHE_AUDIT_BASE_URL` / `CACHE_AUDIT_MODEL` variables). It probes your endpoint on a schedule with `--strict`, writes metrics to the workflow job summary, and uploads the JSON + dark SVG audit card as artifacts.
+Use the composite action in `action.yml` to compare multiple `--probe --json` reports, emit `leaderboard.html` + `trust-badge.svg` + `compare-report.json`, post a job summary table, and fail CI on grade regressions or tampering:
+
+```yaml
+- uses: actions/checkout@v4
+# Pin to a full 40-char commit SHA in production workflows instead of a moving tag
+- uses: prompt-cache-audit/prompt-cache-audit@v0.3.0
+  with:
+    compare-files: 'reports/*.json'
+    min-grade: 'B'
+    fail-on-tamper: 'true'
+    theme: 'dark'
+    output-dir: 'cacheaudit-report'
+```
+
+CLI equivalents:
+
+```bash
+# Self-contained zero-CDN interactive HTML leaderboard (sortable, filterable, diff drawer)
+npx prompt-cache-audit compare gw-a.json gw-b.json --html --out leaderboard.html --theme dark
+
+# Deterministic shields-style SVG trust badge
+npx prompt-cache-audit badge --input compare-report.json --out trust-badge.svg
+npx prompt-cache-audit badge --grade A+ --label "cache trust" --style flat-square --out badge.svg
+
+# Enforce CI gates directly (exit 1 on min-grade breach, exit 2 on tamper/integrity fault)
+npx prompt-cache-audit compare reports/*.json --min-grade B --fail-on-tamper --html --out leaderboard.html
+```
+
+Run the deterministic 6-gateway synthetic benchmark suite (local HTTP SSE mocks for honest pass-through, prefix injector, cache swallower, model downgrader, latency-throttled proxy, and streaming truncator):
+
+```bash
+node benchmarks/six-gateway-benchmark.mjs --out-dir ./benchmark-out
+```
+
+For single-endpoint scheduled probing, [`examples/ci-cache-regression.yml`](examples/ci-cache-regression.yml) remains available as a standalone workflow template.
 
 ## CLI Reference
 
@@ -194,9 +228,10 @@ Copy [`examples/ci-cache-regression.yml`](examples/ci-cache-regression.yml) into
 Usage:
   prompt-cache-audit --probe [options]         Run a 2-turn fixed-prefix prompt-cache probe (<30s)
   prompt-cache-audit --analyze [options]       Analyze ~/.claude/projects/**/*.jsonl & ~/.codex/ logs
-  prompt-cache-audit --compare [files...]      Compare multiple --probe --json gateway reports
-  prompt-cache-audit --share-card --out <svg>  Render a cyber-audit SVG savings card (dark/light)
-  prompt-cache-audit --verify-receipt [opts]   Verify a gateway Ed25519 signed receipt offline
+  cacheaudit --compare [files...]      Compare multiple --probe --json gateway reports
+  cacheaudit --share-card --out <svg>  Render a cyber-audit SVG savings card (dark/light)
+  cacheaudit badge [options]           Render a deterministic shields-style SVG trust badge
+  cacheaudit --verify-receipt [opts]   Verify a gateway Ed25519 signed receipt offline
 ```
 
 *(Installing globally or locally also exposes the shorter `cacheaudit` bin alias.)*
@@ -220,14 +255,24 @@ const report = await analyzeLogs({ source: 'all', days: 30 });
 const svg = renderShareCard(report, { theme: 'dark' });
 ```
 
-Subpath exports are also available: `prompt-cache-audit/probe`, `prompt-cache-audit/analyze`, `prompt-cache-audit/compare`, `prompt-cache-audit/pricing`, `prompt-cache-audit/redact`, `prompt-cache-audit/receipt`, and `prompt-cache-audit/share-card`.
+Subpath exports are also available: `prompt-cache-audit/probe`, `prompt-cache-audit/analyze`, `prompt-cache-audit/compare`, `prompt-cache-audit/pricing`, `prompt-cache-audit/redact`, `prompt-cache-audit/receipt`, `prompt-cache-audit/share-card`, `prompt-cache-audit/trust`, `prompt-cache-audit/badge`, and `prompt-cache-audit/leaderboard-html`.
+
+## Methodology & Known Limits
+
+`cacheaudit` only grades signals observable in request/response telemetry and explicitly states what it cannot prove:
+
+- **Cache billing & pass-through gap**: Measured on two sequential turns with a byte-identical fixed prefix (`~2,200` tokens by default) via `cachePassThroughRatio = cache_read / total_input` (`uncached_fraction = 1 - cachePassThroughRatio`), optional billed-cost discount headers/fields, and Turn 1 -> Turn 2 TTFT speedup. Unpinned multi-provider routers that switch upstreams between turns can also reset prompt caches; pin your upstream route or use `--compare --aggregate` across repeated runs before attributing misses to skimming.
+- **Model-ID mismatch (`response.model != request.model`)**: Flags disclosed identity swaps, tier/version downgrades, or missing/unknown `resolvedModel` on HTTP 200. **Limit**: cannot cryptographically prove upstream model weights or quantization when a provider serves degraded weights under an unchanged model ID.
+- **Prefix growth & Turn 2 rewrites**: Detects unexpected Turn 2 cache rewrites or input-token inflation on an identical prefix. **Limit**: single-principal probe — it does **not** test two-tenant cross-account KV-cache isolation or recover foreign prompt bits.
+- **Cut SSE streams & latency**: Detects SSE connections closing without clean terminal completion (Anthropic `message_stop`, with `message_delta` carrying incremental `stop_reason`/usage beforehand; OpenAI `response.completed` or `response.incomplete` before `[DONE]`). Latency (`p50`/`p95` warm TTFT) is measured from a single vantage point and reflects network distance alongside gateway overhead.
+- **No retention claims**: Does not test or guarantee server-side zero data retention (ZDR) or upstream prompt logging.
 
 ## Security & Privacy
 
-- **Zero runtime dependencies**: Implemented solely with Node.js standard library modules (`node:crypto`, `node:fs`, `node:os`, `node:path`, `node:perf_hooks`, `node:readline`, `node:url`, `node:util`).
-- **No telemetry**: `--analyze`, `--share-card`, and `--verify-receipt` make zero outbound network calls. `--probe` contacts only the explicit target endpoint.
-- **Secret redaction**: API keys are stripped from transport errors, HTTP error snippets, and SVG card strings before output.
-- **Safe cryptographic defaults**: Receipt verification enforces `alg: "Ed25519"`, rejects private key PEM/JWK inputs where a public key is expected, and never trusts unverified status fields embedded in JSON report files.
+- **Zero runtime dependencies**: Implemented solely with Node.js standard library modules (`node:crypto`, `node:fs`, `node:os`, `node:path`, `node:perf_hooks`, `node:url`, `node:util`). The published npm tarball contains only 17 files (`package.json`, `README.md`, `LICENSE`, `bin/cacheaudit.mjs`, and 13 `src/*.mjs` modules).
+- **Strict network boundary**: Offline-first; ZERO unsolicited telemetry — `--probe` sends requests ONLY to the user-specified `--base-url` endpoint (or official provider URL) and phones nowhere else. `--analyze`, `--compare`, `--html`, `--badge`, `--share-card`, and `--verify-receipt` make zero outbound network calls.
+- **Secret redaction**: API keys are stripped from transport errors, HTTP error snippets, HTML leaderboards, and SVG card strings before output.
+- **Safe cryptographic defaults**: Receipt verification enforces `alg: "Ed25519"`, rejects private key PEM/JWK inputs where a public key is expected, and never trusts self-asserted `verified` status or `trust` grade fields embedded in untrusted JSON files.
 
 ## Development & Testing
 

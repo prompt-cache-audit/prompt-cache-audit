@@ -84,6 +84,7 @@ test('probe: Anthropic /v1/messages SSE streaming passes with verified pass-thro
               type: 'message_delta',
               usage: { output_tokens: 4 },
             })}\n\n`,
+            `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
           ],
           (idx) => {
             if (idx === 1) clock += 480; // TTFT = 800ms
@@ -120,6 +121,7 @@ test('probe: Anthropic /v1/messages SSE streaming passes with verified pass-thro
             type: 'message_delta',
             usage: { output_tokens: 4 },
           })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
         ],
         (idx) => {
           if (idx === 1) clock += 180; // TTFT = 300ms
@@ -554,6 +556,7 @@ test('probe: Anthropic SSE message_delta zero-valued fields do not erase message
           type: 'message_delta',
           usage: deltaUsage,
         })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
       ]),
     };
   };
@@ -646,4 +649,149 @@ test('probe: redacts API keys straddling truncation boundaries across HTTP error
       return true;
     }
   );
+});
+
+test('Astra W3-34 B-1: OpenAI Responses API stream with [DONE] but no response.completed is flagged truncated', async () => {
+  const report = await runProbe({
+    provider: 'openai',
+    baseUrl: 'https://proxy.example.test',
+    apiKey: 'sk-w3-34-responses-done-bypass',
+    model: 'gpt-5.2',
+    settleDelayMs: 0,
+    transport: async ({ turn }) => ({
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body:
+        turn === 1
+          ? [
+              'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"abc"}\n\n',
+              'data: [DONE]\n\n',
+            ].join('')
+          : [
+              'data: {"type":"response.output_text.delta","delta":"def"}\n\n',
+              'data: [DONE]\n\n',
+            ].join(''),
+    }),
+  });
+
+  assert.equal(report.turns.turn1.streamCompleted, false);
+  assert.equal(report.turns.turn1.streamTruncated, true);
+  assert.equal(report.turns.turn2.streamCompleted, false);
+  assert.equal(report.turns.turn2.streamTruncated, true);
+});
+
+test('Astra W3-34 B-1: OpenAI Responses API header-only response.* or malformed JSON frame + [DONE] is flagged truncated', async () => {
+  const report = await runProbe({
+    provider: 'openai',
+    baseUrl: 'https://proxy.example.test',
+    apiKey: 'sk-w3-34-responses-header-only',
+    model: 'gpt-5.2',
+    settleDelayMs: 0,
+    transport: async ({ turn }) => ({
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body:
+        turn === 1
+          ? [
+              'event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n',
+              'data: [DONE]\n\n',
+            ].join('')
+          : [
+              'event: response.output_text.delta\ndata: {truncated-json\n\n',
+              'data: [DONE]\n\n',
+            ].join(''),
+    }),
+  });
+
+  assert.equal(report.turns.turn1.streamCompleted, false);
+  assert.equal(report.turns.turn1.streamTruncated, true);
+  assert.equal(report.turns.turn2.streamCompleted, false);
+  assert.equal(report.turns.turn2.streamTruncated, true);
+});
+
+test('Astra W3-34 B-1: OpenAI Chat Completions [DONE] stays completed while response.incomplete stays truncated', async () => {
+  const chatReport = await runProbe({
+    provider: 'openai',
+    baseUrl: 'https://legacy.example.test',
+    apiKey: 'sk-w3-34-chat-compat',
+    model: 'gpt-4o',
+    settleDelayMs: 0,
+    transport: async ({ turn }) => ({
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body: [
+        `data: ${JSON.stringify({
+          id: `chatcmpl_${turn}`,
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { content: `OK-${turn}` }, finish_reason: 'stop' }],
+        })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join(''),
+    }),
+  });
+
+  assert.equal(chatReport.turns.turn1.streamCompleted, true);
+  assert.equal(chatReport.turns.turn1.streamTruncated, false);
+  assert.equal(chatReport.turns.turn2.streamCompleted, true);
+  assert.equal(chatReport.turns.turn2.streamTruncated, false);
+
+  const mixedReport = await runProbe({
+    provider: 'openai',
+    baseUrl: 'https://oai.example.test',
+    apiKey: 'sk-w3-34-resp-inc',
+    model: 'gpt-5.2',
+    settleDelayMs: 0,
+    transport: async ({ turn }) => ({
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body:
+        turn === 1
+          ? [
+              'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}\n\n',
+              'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","model":"gpt-5.2","status":"completed","usage":{"input_tokens":2200,"output_tokens":4}}}\n\n',
+              'data: [DONE]\n\n',
+            ].join('')
+          : [
+              'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}\n\n',
+              'event: response.incomplete\ndata: {"type":"response.incomplete","response":{"id":"r2","model":"gpt-5.2","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":2200,"input_tokens_details":{"cached_tokens":2200},"output_tokens":2}}}\n\n',
+              'data: [DONE]\n\n',
+            ].join(''),
+    }),
+  });
+
+  assert.equal(mixedReport.turns.turn1.streamCompleted, true);
+  assert.equal(mixedReport.turns.turn1.streamTruncated, false);
+  assert.equal(mixedReport.turns.turn2.streamCompleted, false);
+  assert.equal(mixedReport.turns.turn2.streamTruncated, true);
+  assert.equal(mixedReport.turns.turn2.stopReason, 'max_output_tokens');
+});
+
+test('Astra W3-34 B-1: response.completed without [DONE] completes, while response.completed with status=incomplete stays truncated', async () => {
+  const report = await runProbe({
+    provider: 'openai',
+    baseUrl: 'https://oai.example.test',
+    apiKey: 'sk-w3-34-resp-status',
+    model: 'gpt-5.2',
+    settleDelayMs: 0,
+    transport: async ({ turn }) => ({
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body:
+        turn === 1
+          ? [
+              'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK-1"}\n\n',
+              'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","model":"gpt-5.2","usage":{"input_tokens":2200,"output_tokens":4}}}\n\n',
+            ].join('')
+          : [
+              'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK-2"}\n\n',
+              'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r2","model":"gpt-5.2","status":"incomplete","usage":{"input_tokens":2200,"output_tokens":4}}}\n\n',
+              'data: [DONE]\n\n',
+            ].join(''),
+    }),
+  });
+
+  assert.equal(report.turns.turn1.streamCompleted, true);
+  assert.equal(report.turns.turn1.streamTruncated, false);
+  assert.equal(report.turns.turn2.streamCompleted, false);
+  assert.equal(report.turns.turn2.streamTruncated, true);
 });
